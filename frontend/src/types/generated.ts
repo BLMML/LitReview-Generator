@@ -304,3 +304,26 @@ export type PaperDelete = { expected_version: number }
 export type PaperDeletion = { paper_id: string; deleted: true; corpus_revision: number }
 export type ProjectDelete = { expected_version: number; expected_corpus_revision: number }
 export type ProjectDeletion = { project_id: string; deleted: true }
+export type ArxivSearch = {
+  terms: Array<string>
+  category?: string
+  year_from?: number
+  year_to?: number
+}
+export type ArxivCandidate = {
+  source_id: string
+  title: string
+  authors: Array<string>
+  year: number | null
+  source_url: string
+  summary: string
+  doi: string | null
+  has_pdf_link: boolean
+  already_imported: boolean
+}
+export type ArxivSearchResult = {
+  source: 'arxiv'
+  criteria: ArxivSearch
+  searched_at: string
+  candidates: Array<ArxivCandidate>
+}

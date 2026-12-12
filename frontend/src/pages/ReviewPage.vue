@@ -110,7 +110,6 @@ async function refresh() {
     const updated = versions.find((v) => v.id === selected.value!.id)
     if (updated) selected.value = updated
   }
-  loaded.value = true
 }
 function setRevision(revision: ReviewRevision) {
   selected.value = revision
@@ -134,6 +133,7 @@ async function load() {
     if (action.active() && review.value) {
       await store.open(review.value.project_id)
       if (store.run?.id !== review.value.run_id) await store.selectRun(review.value.run_id)
+      if (action.active()) loaded.value = true
     }
   })
 }
@@ -314,7 +314,11 @@ onBeforeUnmount(() => {
       ><span>/</span><span>综述手稿</span>
     </div>
     <ErrorNotice :message="action.error.value" :request-id="action.requestId.value"
-      ><button class="quiet" :disabled="action.pending.value" @click="action.perform(refresh)">
+      ><button
+        class="quiet"
+        :disabled="action.pending.value"
+        @click="loaded ? action.perform(refresh) : load()"
+      >
         重新读取服务器版本（保留草稿）
       </button></ErrorNotice
     ><ErrorNotice :message="store.error" />
@@ -359,7 +363,7 @@ onBeforeUnmount(() => {
         <p>生成任务完成后，首个版本会出现在这里。失败原因和可重试状态请查看任务面板。</p>
         <button class="quiet" :disabled="action.pending.value" @click="load">重新读取结果</button>
       </section>
-      <template v-if="selected"
+      <template v-if="selected && loaded"
         ><div class="editor-toolbar">
           <div>
             <label for="revision-select">正文版本</label

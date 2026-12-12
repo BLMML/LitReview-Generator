@@ -21,11 +21,15 @@ test('real HTTP: two real papers → analysis → evidence → edit → bound va
   await page.getByRole('button', { name: '创建项目 →' }).click()
   await expect(page.getByRole('heading', { name: '论文账本' })).toBeVisible()
   const workspaceUrl = page.url()
-  for (const filename of inputFiles) {
-    await page.getByLabel('本地 PDF').setInputFiles(filename)
-    await page.getByRole('button', { name: '上传论文 ↑' }).click()
-    await expect(page.getByText('论文已上传，重复文件会复用已有记录。')).toBeVisible()
-  }
+  await page.getByLabel('本地 PDF').setInputFiles(inputFiles)
+  await page.getByRole('button', { name: '批量上传论文 ↑' }).click()
+  const queue = page.getByRole('list', { name: '待上传论文' })
+  await expect(queue.getByText('上传成功', { exact: true })).toHaveCount(2)
+  await expect(page.locator('.paper-list h3')).toHaveCount(2)
+  await page.getByLabel('本地 PDF').setInputFiles(inputFiles[0])
+  await page.getByRole('button', { name: '上传论文 ↑' }).click()
+  await expect(queue.getByText('重复文件，已复用', { exact: true })).toBeVisible()
+  await expect(page.locator('.paper-list h3')).toHaveCount(2)
   await page.getByRole('button', { name: '开始分析文献 →' }).click()
   await expect(page.getByRole('button', { name: '重新分析文献 →' })).toBeEnabled({
     timeout: 90_000,
@@ -39,7 +43,7 @@ test('real HTTP: two real papers → analysis → evidence → edit → bound va
   await expect(page.getByRole('heading', { name: '原文在这里' })).toBeVisible()
   await expect(page.locator('canvas')).toHaveAttribute('width', /[1-9]/)
   await page.getByRole('button', { name: '03 / 证据' }).click()
-  await page.getByLabel('在本次分析快照中检索').fill('社会工作 志愿服务 社区')
+  await page.getByLabel('在本次分析快照中检索').fill(process.env.M12_EVIDENCE_QUERY!)
   await page.getByRole('button', { name: '检索证据 →' }).click()
   await expect(page.getByRole('button', { name: '回看原文 ↗' }).first()).toBeVisible({
     timeout: 90_000,
@@ -56,23 +60,31 @@ test('real HTTP: two real papers → analysis → evidence → edit → bound va
   await expect(reviewLink.getByText('正文 v1')).toBeVisible({ timeout: 90_000 })
   await reviewLink.click()
   await expect(page.getByText('此版本已保存', { exact: true })).toBeVisible()
-  const firstBlock = page.getByLabel('研究背景 第 1 块正文', { exact: true })
   const firstSection = page.locator('.section-sheet').first()
-  const originalText = await firstBlock.inputValue()
-  const hasEvidence = (await firstSection.getByRole('button', { name: '引用 1 ↗' }).count()) > 0
-  if (hasEvidence) {
-    await firstSection.getByRole('button', { name: '引用 1 ↗' }).first().click()
-    await expect(page.getByRole('button', { name: '关闭' })).toBeVisible()
-  }
+  const original = firstSection.locator('.editor-block').first()
+  const originalText = await original.locator('textarea').inputValue()
+  const sourceResponse = page.waitForResponse(
+    (r) => /\/runs\/[^/]+\/evidence\/[^/]+$/.test(r.url()) && r.ok(),
+  )
+  await original.getByRole('button', { name: '引用 1 ↗' }).click()
+  const { data: source } = await (await sourceResponse).json()
+  const preview = page.getByRole('complementary', { name: '证据与原文' })
+  await expect(preview.locator('canvas')).toHaveAttribute('width', /[1-9]/)
+  await preview.getByRole('button', { name: '收起' }).click()
+  const blockCount = await firstSection.locator('.editor-block').count()
   await firstSection.getByRole('button', { name: '+ 添加正文块' }).click()
-  await page.getByLabel('研究背景 第 2 块正文', { exact: true }).fill(originalText)
-  if (hasEvidence) {
-    await firstSection.getByRole('button', { name: '+ 选择原文证据' }).nth(1).click()
-    await page.getByRole('button', { name: '把这条证据加入当前块 +' }).click()
-  } else {
-    await firstSection.getByLabel('块 2 类型', { exact: true }).selectOption('transition')
-  }
-  await firstSection.getByRole('button', { name: '删除块', exact: true }).first().click()
+  const newBlock = firstSection.locator('.editor-block').nth(blockCount)
+  await newBlock.locator('textarea').fill(originalText)
+  await newBlock.getByRole('button', { name: '+ 选择原文证据' }).click()
+  await page.getByLabel('快照论文').selectOption(source.paper_id)
+  await page.getByLabel('原文页码（可留空）').fill(String(source.page_number))
+  await page.getByRole('button', { name: '读取证据', exact: true }).click()
+  await page
+    .locator('.candidate-list li')
+    .filter({ has: page.getByText(source.text, { exact: true }) })
+    .getByRole('button', { name: '加入此块 +' })
+    .click()
+  await original.getByRole('button', { name: '删除块', exact: true }).click()
   await expect(page.getByText('有未保存改动', { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: '核验正文 v1 →' })).toBeDisabled()
   await page.getByRole('button', { name: '保存为新版本 →' }).click()
@@ -84,11 +96,10 @@ test('real HTTP: two real papers → analysis → evidence → edit → bound va
   const exportButton = page.getByRole('button', { name: '导出正文 v2 ↓', exact: true })
   await expect(exportButton).toBeDisabled()
   await page.getByLabel('我已阅读这些警示，仍要导出此版本').check()
+  const downloaded = page.waitForEvent('download', { timeout: 90_000 })
   await exportButton.click()
-  await expect(page.getByRole('button', { name: '下载 Word ↓' })).toBeVisible({ timeout: 90_000 })
-  const downloaded = page.waitForEvent('download')
-  await page.getByRole('button', { name: '下载 Word ↓' }).click()
   await (await downloaded).saveAs(path.join(output, 'browser-export-v2.docx'))
+  await expect(page.getByRole('button', { name: '下载 Word ↓' })).toBeVisible()
   await page.keyboard.press('Control+Home')
   await page.screenshot({ path: path.join(output, 'review-desktop.png'), fullPage: true })
   await page.reload()

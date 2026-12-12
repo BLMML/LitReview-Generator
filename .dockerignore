@@ -24,6 +24,9 @@ venv/
 .env
 .env.*
 !.env.example
+user_accounts.xlsx
+docs/登录账号.xlsx
+scripts/make_users_xlsx.py
 
 # 日志与编辑器
 *.log

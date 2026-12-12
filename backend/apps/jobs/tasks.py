@@ -39,8 +39,8 @@ from apps.jobs.services import (
     dispatch,
     execution_heartbeat,
     fail_job,
-    finalize_export_status,
     mark_cancelled,
+    sync_job_resource_status,
 )
 
 logger = logging.getLogger("apps.jobs.tasks")
@@ -172,7 +172,7 @@ def reconcile_jobs() -> dict[str, int]:
                     "details": {},
                     "retryable": True,
                 }
-                finalize_export_status(locked, locked.status, locked.error)
+                sync_job_resource_status(locked, locked.status, locked.error)
                 locked.finished_at = timezone.now()
                 locked.lease_expires_at = None
                 locked.save(

@@ -6,6 +6,9 @@
 *.pem
 *.key
 *api key*.txt
+/user_accounts.xlsx
+/docs/登录账号.xlsx
+/scripts/make_users_xlsx.py
 
 # ── Python ────────────────────────────────────────────────────
 __pycache__/

@@ -36,6 +36,7 @@ interface Options {
   key?: string
   binary?: boolean
   signal?: AbortSignal
+  onResponse?: (response: Response) => void
 }
 export function retryDelay(header: string | null, now = Date.now()) {
   if (!header) return 0
@@ -105,6 +106,7 @@ async function send(path: string, options: Options): Promise<unknown> {
         retryDelay(response.headers.get('Retry-After')),
       )
     }
+    options.onResponse?.(response)
     return options.binary ? await response.blob() : await response.json()
   } catch (error) {
     if (error instanceof ApiError) throw error

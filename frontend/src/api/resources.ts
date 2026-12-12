@@ -23,6 +23,8 @@ import type {
   Section,
   ReviewCreate,
   Envelope,
+  ArxivSearch,
+  ArxivSearchResult,
 } from '../types/contracts'
 const get = <T>(url: string) => request<T>(url)
 const post = <T>(url: string, body: unknown, key?: string) =>
@@ -55,14 +57,29 @@ export const api = {
   patchPaper: (id: string, body: PaperPatch) => patch<Paper>(`/papers/${id}`, body),
   deletePaper: (id: string, expected_version: number) =>
     request<PaperDeletion>(`/papers/${id}`, { method: 'DELETE', body: { expected_version } }),
-  upload: (id: string, file: File, title: string, key: string) => {
+  upload: async (id: string, file: File, title: string, key: string) => {
     const body = new FormData()
     body.append('file', file)
     if (title.trim()) body.append('title', title.trim())
-    return post<Paper>(`/projects/${id}/papers/upload`, body, key)
+    let reused = false
+    const result = await request<Paper>('/projects/' + id + '/papers/upload', {
+      method: 'POST',
+      body,
+      key,
+      onResponse: (response) => {
+        reused = response.headers.get('X-Resource-Reused') === 'true'
+      },
+    })
+    return { ...result, reused }
   },
   importArxiv: (id: string, arxiv_ids: string[], key: string) =>
     post<JobAccepted>(`/projects/${id}/imports/arxiv`, { arxiv_ids }, key),
+  searchArxiv: (id: string, criteria: ArxivSearch, signal: AbortSignal) =>
+    request<ArxivSearchResult>(`/projects/${id}/papers/search/arxiv`, {
+      method: 'POST',
+      body: criteria,
+      signal,
+    }),
   runs: (id: string, n = 1) => get<Run[]>(`/projects/${id}/runs${page(n)}`),
   createRun: (id: string, key: string) => post<JobAccepted>(`/projects/${id}/runs`, {}, key),
   run: (id: string) => get<Run>(`/runs/${id}`),

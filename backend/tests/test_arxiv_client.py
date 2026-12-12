@@ -16,8 +16,56 @@ from tests.conftest import make_pdf_bytes
 
 from apps.common.http import ApiError
 from apps.literature import arxiv
+from apps.literature.models import Paper
 
 pytestmark = pytest.mark.django_db
+
+
+def test_search_requires_ownership_and_returns_deduplicated_candidates(
+    client_a, client_b, project_a, routed, settings,
+):
+    settings.MVP_LIMITS = {**settings.MVP_LIMITS, "ARXIV_MIN_INTERVAL_SECONDS": 0}
+    path = f"/api/v1/projects/{project_a.pk}/papers/search/arxiv"
+    criteria = {"terms": ["self attention", "transformer"], "category": "cs.CL", "year_from": 2015}
+    feed = """<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+    <entry><id>http://arxiv.org/abs/1706.00001v2</id><title>Paper A</title>
+    <arxiv:doi>10.1234/a</arxiv:doi><summary>Real abstract</summary>
+    <published>2017-06-21</published><author><name>Author A</name></author>
+    <link type="application/pdf" href="https://arxiv.org/pdf/1706.00001v2"/></entry>
+    <entry><id>http://arxiv.org/abs/1706.00001v1</id><title>Older version</title></entry>
+    <entry><id>http://arxiv.org/abs/1801.00001v1</id><title>Same DOI</title>
+    <arxiv:doi>10.1234/A</arxiv:doi></entry>
+    <entry><id>http://arxiv.org/abs/1802.00001v1</id><title>Paper B</title></entry>
+    </feed>"""
+    routed.routes["/api/query?search_query="] = _FakeResponse(content=feed.encode())
+
+    assert client_b.post(path, criteria, format="json").status_code == 404
+    assert client_a.post(path, {**criteria, "year_to": 2014}, format="json").status_code == 400
+    assert not routed.calls
+    response = client_a.post(path, criteria, format="json")
+    assert response.status_code == 200, response.json()
+    result = response.json()["data"]
+    assert result["criteria"] == criteria
+    assert [p["source_id"] for p in result["candidates"]] == ["1706.00001v2", "1802.00001v1"]
+    first, second = result["candidates"]
+    assert first["has_pdf_link"] and first["summary"] == "Real abstract" and first["year"] == 2017
+    assert not second["has_pdf_link"] and not Paper.objects.exists()
+    query = httpx.URL(routed.calls[0]).params["search_query"]
+    assert 'all:"self" AND all:"attention"' in query
+    assert "AND cat:cs.CL AND submittedDate:[201501010000 TO 999912312359]" in query
+
+
+def test_search_distinguishes_zero_results_and_upstream_failure(client_a, project_a, routed, settings):
+    settings.MVP_LIMITS = {**settings.MVP_LIMITS, "ARXIV_MIN_INTERVAL_SECONDS": 0}
+    path = f"/api/v1/projects/{project_a.pk}/papers/search/arxiv"
+    criteria = {"terms": ["language model"]}
+    routed.routes["/api/query"] = _FakeResponse(content=b'<feed xmlns="http://www.w3.org/2005/Atom"/>')
+    assert client_a.post(path, criteria, format="json").json()["data"]["candidates"] == []
+    routed.routes["/api/query"] = _FakeResponse(status_code=503)
+    response = client_a.post(path, criteria, format="json")
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
+    assert response.json()["error"]["retryable"]
 
 
 def _atom_entry(arxiv_id: str, *, title: str = "示例论文", published: str = "2021-03-04T12:00:00Z") -> bytes:

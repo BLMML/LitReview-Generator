@@ -94,6 +94,9 @@ ProjectDTO 必含 `id/title/research_question/output_language/version/corpus_rev
 | GET `/projects/{project_id}/papers`               | page、page_size；可选 included=true/false                   | 200  | PaperDTO[]                                                |
 | POST `/projects/{project_id}/papers/upload` **K** | multipart：file 必填；title 可选 1—500 字符                 | 201  | PaperDTO                                                  |
 | POST `/projects/{project_id}/imports/arxiv` **K** | `arxiv_ids`：1—10 个不同的合法 arXiv ID，不接受 URL         | 202  | JobAccepted，kind=import_arxiv                            |
+| POST `/projects/{project_id}/papers/search/arxiv` | `terms` 为 1–5 组关键词，每组最多 120 字符。可选 `category`、`year_from`、`year_to` | 200 | 真实题录按 arXiv 相关性排序，最多 20 篇，含筛选条件和检索时间 |
+
+检索要求项目归属及 CSRF。每组内部按关键词求交集，各组之间按同义表达求并集。年份指首次提交年份。候选按 arXiv 论文编号和 DOI 去重，返回题录中有无 PDF 链接、项目是否已导入。同一论文的不同版本共用项目已导入标记。勾选后仍由导入任务下载、校验和记录逐篇结果。
 | GET `/papers/{paper_id}`                          | 无                                                          | 200  | PaperDTO                                                  |
 | PATCH `/papers/{paper_id}`                        | expected_version；title、authors、year、included 中至少一项 | 200  | PaperDTO                                                  |
 | DELETE `/papers/{paper_id}`                       | JSON：expected_version（正整数）                            | 200  | `{paper_id,deleted:true,corpus_revision}`；从当前账本移除 |

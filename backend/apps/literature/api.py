@@ -17,6 +17,7 @@ from urllib.parse import quote
 from django.conf import settings
 from django.http import FileResponse
 from django.urls import path
+from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.decorators import api_view, parser_classes
 from rest_framework.parsers import MultiPartParser
@@ -24,6 +25,7 @@ from rest_framework.response import Response
 
 from apps.common.auth import require_actor
 from apps.common.http import (
+    ApiError,
     EnvelopePagination,
     StrictSerializer,
     api_error,
@@ -34,7 +36,8 @@ from apps.common.http import (
 )
 from apps.common.idempotency import parse_idempotency_key
 from apps.common.storage import open_asset
-from apps.literature.models import Paper
+from apps.literature.arxiv import arxiv_work_id, search_arxiv
+from apps.literature.models import SOURCE_ARXIV, Paper
 from apps.literature.services import (
     PDF_MEDIA_TYPE,
     delete_paper,
@@ -43,6 +46,7 @@ from apps.literature.services import (
     upload_pdf,
 )
 from apps.projects.models import Project
+from apps.projects.selectors import get_owned_project
 
 
 class PaperSerializer(serializers.Serializer):
@@ -91,6 +95,47 @@ class PaperPatchSerializer(StrictSerializer):
 
 class ArxivImportSerializer(StrictSerializer):
     arxiv_ids = serializers.ListField(child=serializers.CharField(), allow_empty=False)
+
+
+class ArxivSearchSerializer(StrictSerializer):
+    terms = serializers.ListField(
+        child=serializers.CharField(max_length=120), min_length=1, max_length=5,
+    )
+    category = serializers.RegexField(r"^[a-z][a-z-]*(?:\.[A-Za-z]{2})?$", max_length=25, required=False)
+    year_from = serializers.IntegerField(min_value=1991, max_value=9999, required=False)
+    year_to = serializers.IntegerField(min_value=1991, max_value=9999, required=False)
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if attrs.get("year_from", 1991) > attrs.get("year_to", 9999):
+            raise serializers.ValidationError({"year_to": ["结束年份不能早于起始年份"]})
+        return attrs
+
+
+@api_view(["POST"])
+def arxiv_search(request: Any, project_id: Any) -> Response:
+    actor = require_actor(request)
+    project = get_owned_project(actor, project_id)
+    serializer = ArxivSearchSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    search = dict(serializer.validated_data)
+    try:
+        candidates = search_arxiv(**search)
+    except ApiError as exc:
+        if exc.code != "ARXIV_FETCH_FAILED":
+            raise
+        raise api_error("SERVICE_UNAVAILABLE", exc.message, retryable=exc.retryable) from exc
+    known = {
+        arxiv_work_id(source_id)
+        for source_id in Paper.objects.filter(
+            project=project, source=SOURCE_ARXIV, deleted_at__isnull=True, source_id__isnull=False,
+        ).values_list("source_id", flat=True)
+    }
+    for candidate in candidates:
+        candidate["already_imported"] = arxiv_work_id(candidate["source_id"]) in known
+    return success(
+        {"source": "arxiv", "criteria": search, "searched_at": timezone.now(), "candidates": candidates},
+        request=request,
+    )
 
 
 class PaperDeleteSerializer(StrictSerializer):
@@ -240,6 +285,7 @@ def download_paper_file(request: Any, paper_id: Any) -> Response | FileResponse:
 urlpatterns = [
     path("projects/<uuid:project_id>/papers", project_papers, name="project-papers"),
     path("projects/<uuid:project_id>/papers/upload", paper_upload, name="paper-upload"),
+    path("projects/<uuid:project_id>/papers/search/arxiv", arxiv_search, name="arxiv-search"),
     path("projects/<uuid:project_id>/imports/arxiv", arxiv_import, name="arxiv-import"),
     path("papers/<uuid:paper_id>", paper_detail, name="paper-detail"),
     path("papers/<uuid:paper_id>/file", download_paper_file, name="paper-file"),

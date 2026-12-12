@@ -258,6 +258,28 @@ def test_queue_failure_leaves_recoverable_job(actor, project_a, no_broker):
     assert tasks.reconcile_jobs()["redispatched"] == 0
 
 
+def test_expired_analysis_updates_run_in_same_recovery(actor, project_a, no_broker):
+    from apps.analysis.models import AnalysisRun
+
+    run = AnalysisRun.objects.create(
+        project=project_a, corpus_revision=project_a.corpus_revision,
+        research_question=project_a.research_question, output_language="zh-CN",
+    )
+    job = Job.objects.create(
+        project=project_a, requested_by=actor.user, kind="analyze", resource_type="analysis_run",
+        resource_id=run.pk, input_hash="0" * 64,
+    )
+    services.claim_execution(job.pk)
+    Job.objects.filter(pk=job.pk).update(lease_expires_at=timezone.now() - timedelta(seconds=1))
+
+    assert tasks.reconcile_jobs()["expired"] == 1
+    job.refresh_from_db()
+    run.refresh_from_db()
+    assert job.status == run.status == "failed"
+    assert job.error == run.error and run.error["code"] == "WORKER_LOST"
+    assert tasks.reconcile_jobs()["expired"] == 0
+
+
 def test_no_dispatch_on_transaction_rollback(actor, project_a, no_broker):
     with pytest.raises(RuntimeError), transaction.atomic():
         services.accept_job(actor, project_a, "import_arxiv", {"frozen_input": {}})

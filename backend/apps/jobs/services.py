@@ -374,7 +374,7 @@ def cancel_job(actor: ActorContext, job_id: uuid.UUID) -> Job:
             job.status = JOB_STATUS_CANCELLING
             job.cancel_requested_at = job.cancel_requested_at or now
         job.save(update_fields=["status", "cancel_requested_at", "finished_at", "updated_at"])
-        finalize_export_status(job, job.status)
+        sync_job_resource_status(job, job.status)
         return job
 
 
@@ -405,7 +405,7 @@ def _finish(
         if finalize_resource is not None:
             finalize_resource(job)
 
-        finalize_export_status(job, status, error)
+        sync_job_resource_status(job, status, error)
 
         job.status = status
         job.result = dict(result) if result is not None else job.result
@@ -467,7 +467,7 @@ def mark_cancelled(context: ExecutionContext, job: Job) -> Job:
         if locked.cancel_requested_at is None:
             raise api_error("INVALID_JOB_STATE", "没有取消请求")
         locked.status = JOB_STATUS_CANCELLED
-        finalize_export_status(locked, JOB_STATUS_CANCELLED)
+        sync_job_resource_status(locked, JOB_STATUS_CANCELLED)
         locked.finished_at = now
         locked.save(update_fields=["status", "finished_at", "updated_at"])
         return locked
@@ -536,7 +536,7 @@ def retry_job(actor: ActorContext, job_id: uuid.UUID, idempotency: Any | None = 
             # 注意这里复制的是**账本**，不代表本次尝试已经成功——终态仍由执行结果决定。
             result=_inherited_result(previous),
         )
-        finalize_export_status(new_job, JOB_STATUS_QUEUED)
+        sync_job_resource_status(new_job, JOB_STATUS_QUEUED)
         result = AcceptedJob(
             job_id=new_job.id,
             resource_type=new_job.resource_type,
@@ -640,18 +640,21 @@ def _check_retry_resource(job: Job) -> None:
         )
 
 
-def finalize_export_status(job: Job, status: str, error: Mapping | None = None) -> None:
-    """与 Job 同事务同步导出终态；调用方先锁 Job，再更新 Export。"""
-    if job.kind != "export_docx":
-        return
+def sync_job_resource_status(job: Job, status: str, error: Mapping | None = None) -> None:
+    """同步中断时的资源状态；调用方先锁 Job，领域服务已写入的 Run 终态优先。"""
     from django.apps import apps
 
-    target = {"failed": "failed", "cancelled": "cancelled", "queued": "pending"}.get(status)
-    if target is not None:
+    payload = dict(error) if error else None
+    if job.kind == "analyze" and status in {JOB_STATUS_FAILED, JOB_STATUS_CANCELLED}:
+        apps.get_model("analysis", "AnalysisRun").objects.filter(
+            pk=job.resource_id, project_id=job.project_id, status="processing",
+        ).update(status=status, error=payload, updated_at=timezone.now())
+    elif job.kind == "export_docx" and status in {JOB_STATUS_FAILED, JOB_STATUS_CANCELLED, JOB_STATUS_QUEUED}:
+        target = "pending" if status == JOB_STATUS_QUEUED else status
         apps.get_model("reviews", "Export").objects.filter(
             pk=job.resource_id,
             revision__review__project_id=job.project_id,
-        ).exclude(status="ready").update(status=target, error=dict(error) if error else None)
+        ).exclude(status="ready").update(status=target, error=payload)
 
 
 def active_jobs_for_reconcile(*, stale_before: datetime, limit: int = 100) -> list[Job]:

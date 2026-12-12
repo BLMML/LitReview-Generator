@@ -28,6 +28,8 @@ export type {
   ImportBatchResult,
   ErrorDetail,
   ReviewCreate,
+  ArxivSearch,
+  ArxivSearchResult,
 } from './generated'
 // The established serializers use a year map and nullable usage totals. Keep
 // these explicit instead of converting an unknown token count to zero.

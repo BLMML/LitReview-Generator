@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api } from '../api/resources'
 import { useWorkspace } from '../stores/workspace'
 import { useAction } from '../composables/action'
+import { useBatchUpload } from '../composables/batchUpload'
 import { useEvidence } from '../composables/evidence'
 import type { Dispute, Paper, PaperAnalysis, PaperPatch } from '../types/contracts'
 import UploadPanel from '../components/UploadPanel.vue'
+import LiteratureSearch from '../components/LiteratureSearch.vue'
 import PaperList from '../components/PaperList.vue'
 import AnalysisPanel from '../components/AnalysisPanel.vue'
 import SearchPanel from '../components/SearchPanel.vue'
@@ -26,7 +28,31 @@ const tab = ref('papers'),
   expected = ref(1),
   reviewTitle = ref(''),
   target = ref(3000)
-const disabled = computed(() => store.busy || action.pending.value)
+const uploads = useBatchUpload({
+  projectId: () => store.project?.id,
+  isBusy: () => store.busy || action.pending.value || !!action.submission.pending,
+  onUploaded: (paper, reused) => {
+    const index = store.papers.findIndex((p) => p.id === paper.id)
+    if (store.run && (!reused || index < 0)) store.run.is_stale = true
+    if (index < 0) store.papers.unshift(paper)
+    else store.papers[index] = paper
+  },
+  refresh: () => store.refresh(),
+})
+const uploadBlocked = computed(
+  () =>
+    uploads.running.value ||
+    uploads.refreshing.value ||
+    uploads.uncertain.value ||
+    !!uploads.refreshError.value,
+)
+const disabled = computed(() => store.busy || action.pending.value || uploadBlocked.value)
+onBeforeRouteLeave(() => {
+  if (uploads.running.value || uploads.uncertain.value)
+    return window.confirm(
+      '离开后将停止后续上传，当前文件可能已入库；再次进入需重新选择未完成的文件。确定离开？',
+    )
+})
 const successNotice = computed(() => {
   if (
     action.success.value === '任务已受理，可在历史记录查看进度。' &&
@@ -61,6 +87,7 @@ function changeTab(id: string) {
   void router.replace({ query: { ...route.query, tab: id } })
 }
 async function task(signature: string, fn: (key: string) => ReturnType<typeof api.createRun>) {
+  if (uploadBlocked.value) return
   await action.perform(
     () => action.submission.execute(signature, fn),
     async (r) => {
@@ -71,20 +98,6 @@ async function task(signature: string, fn: (key: string) => ReturnType<typeof ap
         await router.replace({ query: { ...route.query, run: r.data.resource_id } })
       }
       action.success.value = '任务已受理，可在历史记录查看进度。'
-    },
-  )
-}
-async function upload(file: File, name: string) {
-  const id = store.project!.id
-  await action.perform(
-    () =>
-      action.submission.execute(
-        `upload:${id}:${file.name}:${file.size}:${file.lastModified}:${name}`,
-        (key) => api.upload(id, file, name, key),
-      ),
-    async () => {
-      action.success.value = '论文已上传，重复文件会复用已有记录。'
-      await store.refresh()
     },
   )
 }
@@ -266,7 +279,7 @@ onBeforeUnmount(() => {
           ><select
             id="run-history"
             :value="store.run?.id ?? ''"
-            :disabled="store.runLoading || action.pending.value"
+            :disabled="store.runLoading || action.pending.value || uploadBlocked"
             @change="selectRun(($event.target as HTMLSelectElement).value)"
           >
             <option value="" disabled>尚无分析</option>
@@ -295,7 +308,7 @@ onBeforeUnmount(() => {
           <JobPanel
             v-if="store.job && tab !== 'jobs'"
             :job="store.job"
-            :disabled="action.pending.value"
+            :disabled="action.pending.value || uploadBlocked"
             :poll-error="store.pollError"
             @cancel="cancel"
             @retry="retry"
@@ -312,10 +325,19 @@ onBeforeUnmount(() => {
           </p>
           <template v-if="tab === 'papers'"
             ><UploadPanel
-              :disabled="store.busy"
+              :disabled="store.busy || !!action.submission.pending"
               :pending="action.pending.value"
-              @upload="upload"
-              @import="importArxiv" /><PaperList
+              :paper-count="store.papers.length"
+              :queue="uploads"
+              @import="importArxiv" />
+            <LiteratureSearch
+              :key="store.project.id"
+              :project-id="store.project.id"
+              :question="store.project.research_question"
+              :papers="store.papers"
+              :disabled="disabled"
+              @import="importArxiv" />
+            <PaperList
               :papers="store.papers"
               :run-papers="store.run?.papers"
               :disabled="disabled"
@@ -408,9 +430,10 @@ onBeforeUnmount(() => {
             ><section class="panel">
               <div class="section-heading">
                 <h2>写一份综述</h2>
-                <span class="mono">DRAFT / 05 SECTIONS</span>
               </div>
-              <p>研究背景、主要方向、代表工作、学术争议、发展趋势。每条主张会保留它的证据。</p>
+              <p>
+                研究背景、研究思路、研究意义、文献综述（理论基础、国内外研究现状）和文献述评（已取得的成果、文献的不足之处、本文创新点）。
+              </p>
               <form @submit.prevent="generate">
                 <label for="review-title">综述标题</label
                 ><input
@@ -471,7 +494,7 @@ onBeforeUnmount(() => {
               <h2>历史记录</h2>
               <button
                 class="quiet"
-                :disabled="action.pending.value"
+                :disabled="action.pending.value || uploadBlocked"
                 @click="action.perform(() => store.refresh())"
               >
                 重新读取
@@ -482,7 +505,9 @@ onBeforeUnmount(() => {
               v-for="j in store.jobs"
               :key="j.id"
               :job="store.job?.id === j.id ? store.job : j"
-              :disabled="action.pending.value || (store.busy && store.job?.id !== j.id)"
+              :disabled="
+                action.pending.value || uploadBlocked || (store.busy && store.job?.id !== j.id)
+              "
               :poll-error="store.job?.id === j.id ? store.pollError : ''"
               @cancel="cancel"
               @retry="retry"

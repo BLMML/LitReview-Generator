@@ -437,6 +437,138 @@ async function fixture(
   return { writes, revision, newer, project }
 }
 
+test('literature discovery sends the confirmed filters and imports only selected PDF candidates', async ({
+  page,
+}) => {
+  await fixture(page)
+  const criteria = {
+    terms: ['masked language model', 'RoBERTa'],
+    category: 'cs.CL',
+    year_from: 2018,
+  }
+  const candidate = {
+    source_id: '1810.04805v2',
+    title: 'BERT baseline',
+    authors: ['Author'],
+    year: 2018,
+    source_url: 'https://arxiv.org/abs/1810.04805v2',
+    summary: 'A test abstract.',
+    doi: null,
+    has_pdf_link: true,
+    already_imported: false,
+  }
+  await page.route('**/papers/search/arxiv', async (route) => {
+    expect(route.request().postDataJSON()).toEqual(criteria)
+    await route.fulfill({
+      json: {
+        data: {
+          source: 'arxiv',
+          criteria,
+          searched_at: now,
+          candidates: [
+            candidate,
+            {
+              ...candidate,
+              source_id: '1907.11692v1',
+              title: 'Metadata only',
+              has_pdf_link: false,
+            },
+          ],
+        },
+        meta: { request_id: 'search_fixture' },
+      },
+    })
+  })
+  await page.route('**/imports/arxiv', async (route) => {
+    expect(route.request().postDataJSON()).toEqual({ arxiv_ids: ['1810.04805v2'] })
+    expect(route.request().headers()['idempotency-key']).toBeTruthy()
+    await route.fulfill({
+      status: 202,
+      json: {
+        data: { job_id: uid(60), resource_type: 'import_batch', resource_id: uid(61) },
+        meta: { request_id: 'import_fixture' },
+      },
+    })
+  })
+  await page.goto(`/projects/${projectId}`)
+  await page.getByText('查找新论文 · arXiv', { exact: true }).click()
+  await page.getByLabel('检索词（同义表达用分号分隔）').fill(criteria.terms.join('；'))
+  await page.getByLabel('arXiv 学科代码').fill(criteria.category)
+  await page.getByLabel('起始年份').fill(String(criteria.year_from))
+  await page.getByRole('button', { name: '检索 arXiv →' }).click()
+  await expect(page.getByRole('link', { name: candidate.title })).toHaveAttribute(
+    'href',
+    candidate.source_url,
+  )
+  await expect(page.getByText('题录未提供 PDF，取得全文后可手动上传。')).toBeVisible()
+  await page.getByRole('checkbox', { name: '选择导入 BERT baseline' }).check()
+  const imported = page.waitForResponse(
+    (r) => r.url().endsWith('/imports/arxiv') && r.status() === 202,
+  )
+  await page.getByRole('button', { name: '导入选中文献 →' }).click()
+  expect((await imported).status()).toBe(202)
+})
+
+test('dispute matrix compares both frozen analyses and opens the original evidence', async ({
+  page,
+}) => {
+  await fixture(page, { papers: true })
+  const rightId = uid(44)
+  const evidenceId = uid(30)
+  const value = (text: string | null, ids: string[] = []) => ({ value: text, evidence_ids: ids })
+  await page.route(`**/runs/${runId}/disputes?*`, (route) =>
+    route.fulfill({
+      json: {
+        data: [
+          {
+            id: uid(91),
+            run_id: runId,
+            left_paper_id: uid(4),
+            right_paper_id: rightId,
+            left_claim: value('观察到变化', [evidenceId]),
+            right_claim: value('研究范围不同'),
+            conditions: {
+              research_question: '共同研究问题',
+              left_conditions: '城镇样本',
+              right_conditions: '乡村样本',
+              comparability_reason: '研究对象不同',
+            },
+            classification: 'different_conditions',
+            reason: '两组样本不同',
+            review_status: 'pending',
+            review_note: '',
+            version: 1,
+          },
+        ],
+        meta: { request_id: 'matrix_fixture', total: 1 },
+      },
+    }),
+  )
+  await page.route(`**/runs/${runId}/papers/*/analysis`, (route) => {
+    const isLeft = route.request().url().includes(uid(4))
+    return route.fulfill({
+      json: {
+        data: {
+          research_question: value('共同问题'),
+          research_object: value(isLeft ? '城镇社区' : '乡村社区', isLeft ? [evidenceId] : []),
+          methods: [value(isLeft ? '问卷' : '访谈')],
+          datasets: [],
+          metrics: [],
+        },
+        meta: { request_id: 'matrix_fixture' },
+      },
+    })
+  })
+  await page.goto(`/projects/${projectId}?tab=analysis`)
+  await page.getByText('逐项核对研究条件', { exact: true }).click()
+  const objectRow = page.getByRole('row', { name: /研究对象/ })
+  await expect(objectRow).toContainText('城镇社区')
+  await expect(objectRow).toContainText('乡村社区')
+  await expect(page.getByRole('row', { name: /评价指标/ })).toContainText('未提取')
+  await objectRow.getByRole('button', { name: '原文 1 ↗' }).click()
+  await expect(page.getByRole('heading', { name: '原文在这里' })).toBeVisible()
+})
+
 test('project deletion confirms scope, cancels safely and persists after refresh', async ({
   page,
 }) => {
@@ -944,4 +1076,263 @@ test('commentary roles and controversy numbers survive a version save, with an h
     analysis_role: 'root_cause',
     controversy_number: 2,
   })
+})
+
+async function batchUploadFixture(
+  page: Page,
+  options: { holdFirst?: boolean; abortFirst?: boolean; existingCount?: number } = {},
+) {
+  const base = await fixture(page)
+  const makePaper = (name: string, n: number): Paper => ({
+    id: uid(2000 + n),
+    project_id: projectId,
+    title: name.replace(/\.pdf$/i, ''),
+    authors: [],
+    year: null,
+    source: 'upload',
+    source_id: null,
+    source_url: null,
+    included: true,
+    version: 1,
+    file_sha256: n.toString(16).padStart(64, '0'),
+    file_size: 100,
+    page_count: 2,
+    original_filename: name,
+    file_url: '/api/v1/papers/' + uid(2000 + n) + '/file',
+    created_at: now,
+    updated_at: now,
+  })
+  const papers = Array.from({ length: options.existingCount ?? 0 }, (_, i) =>
+    makePaper('existing-' + i + '.pdf', i),
+  )
+  const requests: { name: string; key: string; title: string; fileFields: number }[] = []
+  await page.route(
+    (url) => url.pathname === '/api/v1/projects/' + projectId + '/jobs',
+    (route) =>
+      route.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify({
+          data: [makeJob(uid(990), 'cancelled', 'analyze')],
+          meta: { request_id: 'req_batch_jobs', page: 1, page_size: 50, total: 1 },
+        }),
+      }),
+  )
+  const responses = new Map<string, { data: Paper; reused: boolean }>()
+  let releaseFirst!: () => void
+  const firstReply = new Promise<void>((resolve) => {
+    releaseFirst = resolve
+  })
+  let brokenFailed = false
+  const reply = (route: Route, data: unknown, headers: Record<string, string> = {}) =>
+    route.fulfill({
+      contentType: 'application/json',
+      headers,
+      body: JSON.stringify({ data, meta: { request_id: 'req_batch' } }),
+    })
+  await page.route(
+    (url) => url.pathname === '/api/v1/projects/' + projectId + '/papers',
+    (route) =>
+      route.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify({
+          data: papers,
+          meta: { request_id: 'req_batch', page: 1, page_size: 50, total: papers.length },
+        }),
+      }),
+  )
+  await page.route('**/api/v1/projects/' + projectId + '/papers/upload', async (route) => {
+    const body = route.request().postDataBuffer()?.toString('utf8') ?? ''
+    const name = body.match(/name="file"; filename="([^"]+)"/)?.[1] ?? ''
+    const key = route.request().headers()['idempotency-key'] ?? ''
+    requests.push({
+      name,
+      key,
+      title: body.match(/name="title"\r\n\r\n([^\r]*)/)?.[1] ?? '',
+      fileFields: (body.match(/name="file"/g) ?? []).length,
+    })
+    if (options.holdFirst && requests.length === 1) await firstReply
+    if (name === 'broken.pdf' && !brokenFailed) {
+      brokenFailed = true
+      return route.fulfill({
+        status: 400,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: { code: 'PDF_PARSE_FAILED', message: 'PDF 已损坏', details: {}, retryable: false },
+          meta: { request_id: 'req_broken' },
+        }),
+      })
+    }
+    const saved = responses.get(key)
+    if (saved) return reply(route, saved.data, { 'X-Resource-Reused': String(saved.reused) })
+    const repeated = name === 'repeat.pdf' && papers.length ? papers[0] : undefined
+    if (!repeated && papers.length >= 30)
+      return route.fulfill({
+        status: 422,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          error: {
+            code: 'PAPER_LIMIT_EXCEEDED',
+            message: '项目最多 30 篇论文',
+            details: {},
+            retryable: false,
+          },
+          meta: { request_id: 'req_capacity' },
+        }),
+      })
+    const paper = repeated ?? makePaper(name, papers.length)
+    if (!repeated) {
+      const selectedTitle = requests.at(-1)!.title
+      if (selectedTitle) paper.title = selectedTitle
+      papers.push(paper)
+      base.project.corpus_revision++
+    }
+    responses.set(key, { data: paper, reused: !!repeated })
+    if (options.abortFirst && requests.length === 1) return route.abort('failed')
+    return reply(route, paper, { 'X-Resource-Reused': String(!!repeated) })
+  })
+  return { requests, papers, releaseFirst }
+}
+function uploadFile(name: string) {
+  return {
+    name,
+    mimeType: 'application/pdf',
+    buffer: Buffer.concat([
+      readFileSync(new URL('../fixtures/evidence.pdf', import.meta.url)),
+      Buffer.from('\n% ' + name),
+    ]),
+  }
+}
+
+test('batch PDF upload selects many files, queues serially, keeps successes and retries only failures', async ({
+  page,
+}) => {
+  const state = await batchUploadFixture(page, { holdFirst: true, existingCount: 2 })
+  await page.goto('/projects/' + projectId)
+  const analyze = page.getByRole('button', { name: '重新分析文献 →' })
+  await expect(analyze).toBeEnabled()
+  const uploadButton = page.getByRole('button', { name: '批量上传论文 ↑', exact: true })
+  await expect(uploadButton).toBeDisabled()
+  const originalTop = await uploadButton.evaluate(
+    (button) => button.getBoundingClientRect().top + window.scrollY,
+  )
+  await page
+    .getByLabel('本地 PDF（可多选）')
+    .setInputFiles(['alpha.pdf', 'broken.pdf', 'beta.pdf', 'repeat.pdf'].map(uploadFile))
+  const rows = page.getByRole('list', { name: '待上传论文' }).locator('li')
+  await rows.nth(0).getByLabel('论文标题（可选）').fill('论文甲')
+  expect(
+    await uploadButton.evaluate((button) => button.getBoundingClientRect().top + window.scrollY),
+  ).toBeCloseTo(originalTop, 1)
+  const controlsBottom = await uploadButton.evaluate(
+    (button) => button.getBoundingClientRect().bottom + window.scrollY,
+  )
+  const listTop = await rows
+    .nth(0)
+    .evaluate((row) => row.getBoundingClientRect().top + window.scrollY)
+  expect(controlsBottom).toBeLessThan(listTop)
+  mkdirSync('../.data/m12-qa', { recursive: true })
+  await page
+    .locator('.upload-panel')
+    .screenshot({ path: '../.data/m12-qa/batch-upload-controls-top.png' })
+  await page.getByRole('button', { name: '批量上传论文 ↑' }).click()
+  await expect.poll(() => state.requests.length).toBe(1)
+  await expect(analyze).toBeDisabled()
+  await expect(page.getByRole('button', { name: '导入 arXiv →' })).toBeDisabled()
+  expect(state.requests).toHaveLength(1)
+  await page.getByRole('button', { name: '历史记录', exact: true }).click()
+  await expect(page.getByRole('button', { name: '重试任务', exact: true })).toBeDisabled()
+  await expect(page.getByRole('button', { name: '重新读取', exact: true })).toBeDisabled()
+  await page.getByRole('button', { name: '01 / 文献', exact: true }).click()
+  state.releaseFirst()
+  await expect(rows.nth(3)).toHaveAttribute('data-state', 'reused')
+  await expect(rows.nth(1)).toHaveAttribute('data-state', 'failed')
+  expect(
+    await uploadButton.evaluate((button) => button.getBoundingClientRect().top + window.scrollY),
+  ).toBeCloseTo(originalTop, 1)
+  await expect(page.getByRole('button', { name: '重试失败项', exact: true })).toBeEnabled()
+  expect(state.requests.map((r) => r.name)).toEqual([
+    'alpha.pdf',
+    'broken.pdf',
+    'beta.pdf',
+    'repeat.pdf',
+  ])
+  expect(state.requests[0].title).toBe('论文甲')
+  expect(state.requests[2].title).toBe('')
+  expect(state.requests.every((r) => r.fileFields === 1 && !!r.key)).toBe(true)
+  await page.getByRole('button', { name: '重试失败项', exact: true }).click()
+  await expect(rows.nth(1)).toHaveAttribute('data-state', 'succeeded')
+  expect(state.requests.map((r) => r.name)).toEqual([
+    'alpha.pdf',
+    'broken.pdf',
+    'beta.pdf',
+    'repeat.pdf',
+    'broken.pdf',
+  ])
+  await page.getByRole('button', { name: '02 / 分析', exact: true }).click()
+  await page.getByRole('button', { name: '01 / 文献', exact: true }).click()
+  await expect(page.getByRole('list', { name: '待上传论文' }).locator('li').nth(3)).toHaveAttribute(
+    'data-state',
+    'reused',
+  )
+})
+
+test('batch PDF upload confirms an uncertain response with its original key before continuing', async ({
+  page,
+}) => {
+  const state = await batchUploadFixture(page, { abortFirst: true })
+  await page.goto('/projects/' + projectId)
+  await page
+    .getByLabel('本地 PDF（可多选）')
+    .setInputFiles(['first.pdf', 'second.pdf'].map(uploadFile))
+  await page.getByRole('button', { name: '批量上传论文 ↑' }).click()
+  const rows = page.getByRole('list', { name: '待上传论文' }).locator('li')
+  await expect(rows.nth(0)).toHaveAttribute('data-state', 'uncertain')
+  await expect(page.getByRole('button', { name: '重试失败项并继续' })).toBeEnabled()
+  expect(state.requests).toHaveLength(1)
+  await expect(page.getByLabel('本地 PDF（可多选）')).toBeDisabled()
+  await expect(page.getByRole('button', { name: '批量上传论文 ↑' })).toBeDisabled()
+  await page.getByRole('button', { name: '重试失败项并继续' }).click()
+  await expect(rows.nth(1)).toHaveAttribute('data-state', 'succeeded')
+  expect(state.requests.map((r) => r.name)).toEqual(['first.pdf', 'first.pdf', 'second.pdf'])
+  expect(state.requests[0].key).toBe(state.requests[1].key)
+  expect(state.papers).toHaveLength(2)
+})
+
+test('batch PDF upload checks local file types and fits a narrow screen with long filenames', async ({
+  page,
+}) => {
+  const state = await batchUploadFixture(page)
+  await page.setViewportSize({ width: 375, height: 900 })
+  await page.goto('/projects/' + projectId)
+  const long = '研究资料'.repeat(12) + '.pdf'
+  await page
+    .getByLabel('本地 PDF（可多选）')
+    .setInputFiles([uploadFile('notes.txt'), uploadFile('valid.pdf'), uploadFile(long)])
+  const rows = page.getByRole('list', { name: '待上传论文' }).locator('li')
+  await expect(rows.nth(0)).toContainText('请选择 PDF 文件')
+  await page.getByRole('button', { name: '批量上传论文 ↑' }).click()
+  await expect(rows.nth(2)).toHaveAttribute('data-state', 'succeeded')
+  expect(state.requests.map((r) => r.name)).toEqual(['valid.pdf', long])
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  )
+  mkdirSync('../.data/m12-qa', { recursive: true })
+  await page.screenshot({ path: '../.data/m12-qa/batch-upload-mobile.png', fullPage: true })
+})
+
+test('batch PDF upload enforces remaining capacity while still accepting duplicate files', async ({
+  page,
+}) => {
+  const state = await batchUploadFixture(page, { existingCount: 29 })
+  await page.goto('/projects/' + projectId)
+  await page
+    .getByLabel('本地 PDF（可多选）')
+    .setInputFiles(['last-slot.pdf', 'over-limit.pdf', 'repeat.pdf'].map(uploadFile))
+  await page.getByRole('button', { name: '批量上传论文 ↑' }).click()
+  const rows = page.getByRole('list', { name: '待上传论文' }).locator('li')
+  await expect(rows.nth(2)).toHaveAttribute('data-state', 'reused')
+  await expect(rows.nth(1)).toHaveAttribute('data-state', 'failed')
+  await expect(rows.nth(1)).toContainText('项目最多 30 篇论文')
+  expect(state.papers).toHaveLength(30)
+  expect(state.requests).toHaveLength(3)
 })

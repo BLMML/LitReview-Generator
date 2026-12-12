@@ -4511,6 +4511,96 @@
           }
         }
       }
+    },
+    "/projects/{project_id}/papers/search/arxiv": {
+      "post": {
+        "operationId": "searchArxiv",
+        "summary": "按关键词检索 arXiv 题录",
+        "tags": [
+          "projects"
+        ],
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "X-CSRFToken",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "arXiv 检索题录。只有导入成功才计入项目容量。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ArxivSearchResult"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "request_id": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "request_id"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data",
+                    "meta"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArxivSearch"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -6546,6 +6636,133 @@
         "required": [
           "project_id",
           "deleted"
+        ]
+      },
+      "ArxivSearch": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "terms": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 5,
+            "items": {
+              "type": "string",
+              "maxLength": 120
+            }
+          },
+          "category": {
+            "type": "string",
+            "maxLength": 25,
+            "pattern": "^[a-z][a-z-]*(?:\\.[A-Za-z]{2})?$"
+          },
+          "year_from": {
+            "type": "integer",
+            "minimum": 1991,
+            "maximum": 9999
+          },
+          "year_to": {
+            "type": "integer",
+            "minimum": 1991,
+            "maximum": 9999
+          }
+        },
+        "required": [
+          "terms"
+        ]
+      },
+      "ArxivCandidate": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "source_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "authors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "year": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "doi": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "has_pdf_link": {
+            "type": "boolean"
+          },
+          "already_imported": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "source_id",
+          "title",
+          "authors",
+          "year",
+          "source_url",
+          "summary",
+          "doi",
+          "has_pdf_link",
+          "already_imported"
+        ]
+      },
+      "ArxivSearchResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "type": "string",
+            "enum": [
+              "arxiv"
+            ]
+          },
+          "criteria": {
+            "$ref": "#/components/schemas/ArxivSearch"
+          },
+          "searched_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "candidates": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "$ref": "#/components/schemas/ArxivCandidate"
+            }
+          }
+        },
+        "required": [
+          "source",
+          "criteria",
+          "searched_at",
+          "candidates"
         ]
       }
     },

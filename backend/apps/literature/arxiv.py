@@ -23,9 +23,9 @@ import time
 import uuid
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import httpx
 from django.conf import settings
@@ -40,6 +40,7 @@ ARXIV_ID_PATTERN = re.compile(r"^(?:[a-z-]+(?:\.[A-Z]{2})?/\d{7}|\d{4}\.\d{4,5})
 ARXIV_ALLOWED_HOSTS = ("arxiv.org", "export.arxiv.org")
 
 ATOM_NAMESPACE = "{http://www.w3.org/2005/Atom}"
+ARXIV_NAMESPACE = "{http://arxiv.org/schemas/atom}"
 PDF_MEDIA_TYPE = "application/pdf"
 
 # 无版本号时由接口解析出的具体版本；vN 后缀
@@ -337,17 +338,16 @@ def _parse_atom(body: bytes) -> Any:
 
     解析失败会抛 `ElementTree.ParseError` / `ValueError`，由调用方映射为业务错误。
     """
-    if b"<!DOCTYPE" in body.upper():
+    xml = body.decode("utf-8-sig")
+    if "\x00" in xml or "<!DOCTYPE" in xml.upper():
         raise ValueError("响应包含文档类型定义，已按不可信输入拒绝")
     parser = ElementTree.XMLParser()
-    parser.feed(body)
+    parser.feed(xml)
     return parser.close()
 
 
-def fetch_metadata(arxiv_id: str) -> SourceMetadata:
-    """获取真实元数据。无版本 ID 需先解析并冻结具体版本。"""
-    requested = _validate_arxiv_id(arxiv_id)
-    url = f"https://export.arxiv.org/api/query?id_list={requested}&max_results=1"
+def _query_feed(**params: str | int) -> Any:
+    url = f"https://export.arxiv.org/api/query?{urlencode(params)}"
     body, final_url, _media = _fetch_bytes(url)
     # 最终地址也必须仍在白名单内，防止 30x 把人带到别处
     _require_allowed_url(final_url)
@@ -357,13 +357,23 @@ def fetch_metadata(arxiv_id: str) -> SourceMetadata:
     except (ElementTree.ParseError, ValueError) as exc:
         raise api_error("ARXIV_FETCH_FAILED", "arXiv 返回内容无法解析", retryable=True) from exc
 
-    entry = root.find(f"{ATOM_NAMESPACE}entry")
+    if root.tag != f"{ATOM_NAMESPACE}feed":
+        raise api_error("ARXIV_FETCH_FAILED", "arXiv 未返回文献题录", retryable=True)
+    return root
+
+
+def fetch_metadata(arxiv_id: str) -> SourceMetadata:
+    """获取真实元数据。无版本 ID 需先解析并冻结具体版本。"""
+    requested = _validate_arxiv_id(arxiv_id)
+    entry = _query_feed(id_list=requested, max_results=1).find(f"{ATOM_NAMESPACE}entry")
     if entry is None:
         raise api_error("ARXIV_FETCH_FAILED", "该 arXiv ID 没有对应记录", retryable=False)
 
     entry_id = _text(entry.find(f"{ATOM_NAMESPACE}id"))
-    resolved = _resolve_version(requested, entry_id)
+    return _entry_metadata(entry, _resolve_version(requested, entry_id))
 
+
+def _entry_metadata(entry: Any, resolved: str) -> SourceMetadata:
     title = _text(entry.find(f"{ATOM_NAMESPACE}title"))
     if not title:
         raise api_error("ARXIV_FETCH_FAILED", "arXiv 未返回标题", retryable=True)
@@ -388,6 +398,59 @@ def fetch_metadata(arxiv_id: str) -> SourceMetadata:
         year=year,
         source_url=f"https://arxiv.org/abs/{resolved}",
     )
+
+
+def arxiv_work_id(source_id: str) -> str:
+    return _VERSION_SUFFIX.sub("", source_id)
+
+
+def search_arxiv(
+    terms: list[str], *, category: str = "", year_from: int | None = None, year_to: int | None = None
+) -> list[dict[str, Any]]:
+    """Return up to 20 deduplicated metadata records in provider relevance order."""
+    alternatives = []
+    for term in terms:
+        words = re.findall(r"[^\W_]+(?:[-'][^\W_]+)*", term)
+        if not words:
+            raise api_error("VALIDATION_ERROR", "每组关键词至少包含一个词")
+        alternatives.append("(" + " AND ".join(f'all:"{word}"' for word in words) + ")")
+    query = "(" + " OR ".join(alternatives) + ")"
+    if category:
+        query += f" AND cat:{category}"
+    if year_from is not None or year_to is not None:
+        query += f" AND submittedDate:[{year_from or 1991}01010000 TO {year_to or 9999}12312359]"
+
+    root = _query_feed(search_query=query, max_results=20, sortBy="relevance")
+    seen_ids, seen_dois = set(), set()
+    candidates = []
+    for entry in root.findall(f"{ATOM_NAMESPACE}entry"):
+        entry_id = _text(entry.find(f"{ATOM_NAMESPACE}id"))
+        if "/api/errors" in entry_id:
+            raise api_error("ARXIV_FETCH_FAILED", "arXiv 拒绝了检索请求", retryable=False)
+        source_id = entry_id.rsplit("/abs/", 1)[-1]
+        if not (ARXIV_ID_PATTERN.fullmatch(source_id) and _VERSION_SUFFIX.search(source_id)):
+            continue
+        work_id = arxiv_work_id(source_id)
+        doi = _text(entry.find(f"{ARXIV_NAMESPACE}doi")) or None
+        doi_key = (doi or "").lower().removeprefix("https://doi.org/")
+        if work_id in seen_ids or (doi_key and doi_key in seen_dois):
+            continue
+        metadata = _entry_metadata(entry, source_id)
+        has_pdf_link = any(
+            link.get("type") == "application/pdf" for link in entry.findall(f"{ATOM_NAMESPACE}link")
+        )
+        candidates.append({
+            **asdict(metadata),
+            "summary": _text(entry.find(f"{ATOM_NAMESPACE}summary")),
+            "doi": doi,
+            "has_pdf_link": has_pdf_link,
+        })
+        seen_ids.add(work_id)
+        if doi_key:
+            seen_dois.add(doi_key)
+        if len(candidates) == 20:
+            break
+    return candidates
 
 
 def download_pdf(source_record: SourceMetadata) -> StagedFile:

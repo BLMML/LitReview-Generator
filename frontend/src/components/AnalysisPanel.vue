@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { Run, Topic, Dispute, PaperAnalysis, EvidenceText } from '../types/contracts'
+import DisputeMatrix from './DisputeMatrix.vue'
 const props = defineProps<{
   run: Run
   topics: Topic[]
@@ -201,6 +202,12 @@ const classifications = {
             </div>
           </div>
         </div>
+        <DisputeMatrix
+          :dispute="d"
+          :left-title="paperTitle(d.left_paper_id)"
+          :right-title="paperTitle(d.right_paper_id)"
+          @evidence="emit('evidence', $event)"
+        />
         <p><strong>可比性：</strong>{{ d.conditions.comparability_reason }}</p>
         <p>{{ d.reason }}</p>
         <label :for="`note-${d.id}`">人工复核备注</label
