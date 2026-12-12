@@ -16,6 +16,7 @@ import type {
   Retrieval,
   Review,
   ReviewRevision,
+  ReviewCoverage,
   Validation,
   Export,
   Job,
@@ -72,8 +73,8 @@ export const api = {
     })
     return { ...result, reused }
   },
-  importArxiv: (id: string, arxiv_ids: string[], key: string) =>
-    post<JobAccepted>(`/projects/${id}/imports/arxiv`, { arxiv_ids }, key),
+  importArxiv: (id: string, arxiv_ids: string[], key: string, search_id?: string) =>
+    post<JobAccepted>(`/projects/${id}/imports/arxiv`, { arxiv_ids, search_id }, key),
   searchArxiv: (id: string, criteria: ArxivSearch, signal: AbortSignal) =>
     request<ArxivSearchResult>(`/projects/${id}/papers/search/arxiv`, {
       method: 'POST',
@@ -109,6 +110,8 @@ export const api = {
   revisions: (id: string, n = 1) => get<ReviewRevision[]>(`/reviews/${id}/revisions${page(n)}`),
   revision: (review: string, id: string) =>
     get<ReviewRevision>(`/reviews/${review}/revisions/${id}`),
+  reviewCoverage: (review: string, id: string) =>
+    get<ReviewCoverage>(`/reviews/${review}/revisions/${id}/coverage`),
   saveRevision: (id: string, base_revision_number: number, sections: Section[]) =>
     post<ReviewRevision>(`/reviews/${id}/revisions`, { base_revision_number, sections }),
   validations: (id: string, n = 1) => get<Validation[]>(`/reviews/${id}/validations${page(n)}`),

@@ -43,7 +43,7 @@ cd "D:\LitReview Generator"
 ```powershell
 cd "D:\LitReview Generator\backend"
 Remove-Item Env:LLM_MAX_INPUT_TOKENS -ErrorAction SilentlyContinue
-Remove-Item Env:LLM_MODE -ErrorAction SilentlyContinue
+$env:LLM_MODE = 'mock'
 ..\.venv\Scripts\python.exe manage.py migrate
 ..\.venv\Scripts\python.exe manage.py runserver 127.0.0.1:8000 --noreload
 ```
@@ -55,11 +55,11 @@ Remove-Item Env:LLM_MODE -ErrorAction SilentlyContinue
 ```powershell
 cd "D:\LitReview Generator\backend"
 Remove-Item Env:LLM_MAX_INPUT_TOKENS -ErrorAction SilentlyContinue
-Remove-Item Env:LLM_MODE -ErrorAction SilentlyContinue
+$env:LLM_MODE = 'mock'
 ..\.venv\Scripts\python.exe -m celery -A config worker --pool=solo --concurrency=1 --loglevel=INFO
 ```
 
-启动命令清除当前终端的旧模型模式覆盖，Web、worker 和 beat 统一读取根目录 `.env`。本机现已按用户授权启用 `LLM_MODE=real`，新模型任务会按配置计费。
+本地验收命令在 Web、worker 和 beat 统一设置 `LLM_MODE=mock`，其他连接配置从根目录 `.env` 读取。使用隔离数据库、Redis 和私有文件目录演练。
 
 Windows 使用 `--pool=solo`。出现 `Connected to redis` 和 `ready` 表示 worker 就绪；`mingle: all alone` 是单 worker 的正常日志。
 
@@ -70,7 +70,7 @@ Windows 使用 `--pool=solo`。出现 `Connected to redis` 和 `ready` 表示 wo
 ```powershell
 cd "D:\LitReview Generator\backend"
 Remove-Item Env:LLM_MAX_INPUT_TOKENS -ErrorAction SilentlyContinue
-Remove-Item Env:LLM_MODE -ErrorAction SilentlyContinue
+$env:LLM_MODE = 'mock'
 ..\.venv\Scripts\python.exe -m celery -A config beat --loglevel=INFO --schedule "../.data/celerybeat-schedule"
 ```
 
@@ -144,7 +144,7 @@ MVP 不提供公开注册。管理员登录管理后台，在“用户”中新�
 
 | 配置 / 限制                                | 当前口径                                                                 |
 | ------------------------------------------ | ------------------------------------------------------------------------ |
-| `LLM_MODE`                                 | 代码默认 `mock`；本机 `.env` 已授权启用 `real`，arXiv 导入两种模式均出网                        |
+| `LLM_MODE`                                 | 候选验收使用 `mock`。arXiv 检索和导入在两种模式下均访问公开数据源。 |
 | `LLM_MAX_INPUT_TOKENS`                     | **384000**；完整提示词 UTF-8 字节数加封装余量的保守上界                  |
 | `LLM_MAX_OUTPUT_TOKENS`                    | **4096**；与论文输入容量分别控制                                         |
 | `LLM_MAX_CONCURRENCY` / `LLM_MAX_ATTEMPTS` | 部署级并发 2；最多 3 次尝试，含最多一次格式修复                          |

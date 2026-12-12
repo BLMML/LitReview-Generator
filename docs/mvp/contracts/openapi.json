@@ -4601,6 +4601,96 @@
           }
         }
       }
+    },
+    "/reviews/{review_id}/revisions/{revision_id}/coverage": {
+      "get": {
+        "operationId": "getReviewCoverage",
+        "summary": "统计指定正文版本的引用覆盖",
+        "tags": [
+          "reviews"
+        ],
+        "parameters": [
+          {
+            "name": "review_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "revision_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ReviewCoverage"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "request_id": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "request_id"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "data",
+                    "meta"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -6285,6 +6375,10 @@
             "minItems": 1,
             "uniqueItems": true,
             "description": "只接受经后端合法性验证的arXiv ID，不接受URL。"
+          },
+          "search_id": {
+            "type": "string",
+            "format": "uuid"
           }
         },
         "required": [
@@ -6737,6 +6831,10 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
           "source": {
             "type": "string",
             "enum": [
@@ -6759,10 +6857,64 @@
           }
         },
         "required": [
+          "id",
           "source",
           "criteria",
           "searched_at",
           "candidates"
+        ]
+      },
+      "ReviewCoverage": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "revision_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "papers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "paper_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "parsed": {
+                  "type": "boolean"
+                },
+                "cited_blocks": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "paper_id",
+                "title",
+                "parsed",
+                "cited_blocks"
+              ]
+            }
+          },
+          "evidence_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unresolved_evidence_count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "revision_id",
+          "papers",
+          "evidence_count",
+          "unresolved_evidence_count"
         ]
       }
     },

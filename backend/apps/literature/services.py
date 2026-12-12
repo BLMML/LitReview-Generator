@@ -44,7 +44,7 @@ from apps.common.storage import commit_asset, discard_staged
 from apps.jobs.models import JOB_KIND_IMPORT_ARXIV, Job
 from apps.jobs.services import accept_job, complete_job, fail_job, mark_cancelled, record_progress
 from apps.literature import arxiv as arxiv_client
-from apps.literature.models import SOURCE_ARXIV, SOURCE_UPLOAD, Paper
+from apps.literature.models import SOURCE_ARXIV, SOURCE_UPLOAD, ArxivSearchRecord, Paper
 from apps.parsing.pdf import inspect_pdf_file
 
 logger = logging.getLogger("apps.literature.services")
@@ -521,6 +521,8 @@ def import_arxiv(
     project_id: Any,
     arxiv_ids: Sequence[str],
     key: Any,
+    *,
+    search_id: Any = None,
 ) -> Any:
     """受理 arXiv 批量导入（1—10 个不同 ID）。
 
@@ -543,11 +545,22 @@ def import_arxiv(
         }
         for arxiv_id in requested
     ]
+    frozen_input = {"arxiv_ids": requested, "items": items}
+    if search_id is not None:
+        search = ArxivSearchRecord.objects.filter(pk=search_id, project=project).first()
+        if search is None:
+            raise api_error("NOT_FOUND")
+        available_ids = {
+            candidate["source_id"] for candidate in search.candidates if candidate["has_pdf_link"]
+        }
+        if not set(requested) <= available_ids:
+            raise api_error("VALIDATION_ERROR", "只能导入本次检索中带 PDF 链接的候选文献")
+        frozen_input["search_id"] = str(search.pk)
     return accept_job(
         actor,
         project,
         JOB_KIND_IMPORT_ARXIV,
-        {"frozen_input": {"arxiv_ids": requested, "items": items}},
+        {"frozen_input": frozen_input},
         idempotency=key,
         # 契约（03 第 2.2 节）要求受理时 `Job.result.items` 就存在，
         # 不能等 worker 执行后才出现；否则 202 之后立刻查询会拿到 null。

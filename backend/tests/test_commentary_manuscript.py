@@ -156,6 +156,34 @@ def test_complete_commentary_export_uses_fixed_hierarchy_without_insufficient_no
     assert not any("争议证据不足" in p.text or "模拟草稿" in p.text for p in word.paragraphs)
 
 
+def test_revision_coverage_counts_distinct_evidence_and_remains_owner_scoped(client_a, client_b, generated):
+    from apps.parsing.evidence import get_evidence_batch
+
+    revision = generated.revision
+    url = f"/api/v1/reviews/{generated.review.id}/revisions/{revision.id}/coverage"
+    assert client_b.get(url).status_code == 404
+    response = client_a.get(url)
+    assert response.status_code == 200, response.json()
+    result = response.json()["data"]
+    blocks = [block for section in revision.sections for block in section["blocks"]]
+    cited = {eid for block in blocks for eid in block["evidence_ids"]}
+    expected = {}
+    for row in get_evidence_batch(revision.run, cited):
+        expected.setdefault(str(row["paper_id"]), set()).add(row["id"])
+    assert result["evidence_count"] == len(cited)
+    assert result["unresolved_evidence_count"] == 0
+    assert result["revision_id"] == str(revision.id)
+    for row in result["papers"]:
+        original = expected.get(row["paper_id"], set())
+        assert row["cited_blocks"] == sum(
+            bool(original.intersection(block["evidence_ids"]))
+            for block in blocks
+        )
+    assert {paper["paper_id"] for paper in result["papers"]} == {
+        str(paper.paper_id) for paper in revision.run.run_papers.all()
+    }
+
+
 def test_historical_six_slot_revision_remains_readable_and_hash_compatible(client_a, generated):
     by_key = {s["section_key"]: s for s in generated.revision.sections}
     sections = []

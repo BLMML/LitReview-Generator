@@ -270,7 +270,7 @@ export type LoginInput = { username: string; password: string }
 export type ProjectCreate = { title: string; research_question: string; output_language?: 'zh-CN' }
 export type ProjectPatch = { expected_version: number; title?: string; research_question?: string }
 export type PaperUpload = { file: string; title?: string }
-export type ArxivImport = { arxiv_ids: Array<string> }
+export type ArxivImport = { arxiv_ids: Array<string>; search_id?: string }
 export type PaperPatch = {
   expected_version: number
   title?: string
@@ -322,8 +322,15 @@ export type ArxivCandidate = {
   already_imported: boolean
 }
 export type ArxivSearchResult = {
+  id: string
   source: 'arxiv'
   criteria: ArxivSearch
   searched_at: string
   candidates: Array<ArxivCandidate>
+}
+export type ReviewCoverage = {
+  revision_id: string
+  papers: Array<{ paper_id: string; title: string; parsed: boolean; cited_blocks: number }>
+  evidence_count: number
+  unresolved_evidence_count: number
 }

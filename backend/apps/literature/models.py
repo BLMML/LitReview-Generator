@@ -16,11 +16,22 @@ from django.conf import settings
 from django.db import models
 from django.db.models import Q
 
-from apps.common.models import TimeStampedModel
+from apps.common.models import CreatedAtModel, TimeStampedModel
 
 SOURCE_UPLOAD = "upload"
 SOURCE_ARXIV = "arxiv"
 PAPER_SOURCES = (SOURCE_UPLOAD, SOURCE_ARXIV)
+
+
+class ArxivSearchRecord(CreatedAtModel):
+    """Immutable search metadata. Candidates do not occupy paper capacity."""
+
+    project = models.ForeignKey("projects.Project", on_delete=models.PROTECT)
+    criteria = models.JSONField()
+    candidates = models.JSONField()
+
+    class Meta:
+        db_table = "literature_arxiv_search"
 
 
 class Paper(TimeStampedModel):

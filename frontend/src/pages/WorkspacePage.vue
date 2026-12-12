@@ -101,9 +101,11 @@ async function task(signature: string, fn: (key: string) => ReturnType<typeof ap
     },
   )
 }
-async function importArxiv(ids: string[]) {
+async function importArxiv(ids: string[], searchId?: string) {
   const id = store.project!.id
-  await task(JSON.stringify(['import', id, ids]), (key) => api.importArxiv(id, ids, key))
+  await task(JSON.stringify(['import', id, ids, searchId]), (key) =>
+    api.importArxiv(id, ids, key, searchId),
+  )
 }
 async function savePaper(id: string, body: PaperPatch) {
   await action.perform(

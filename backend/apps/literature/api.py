@@ -17,7 +17,6 @@ from urllib.parse import quote
 from django.conf import settings
 from django.http import FileResponse
 from django.urls import path
-from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.decorators import api_view, parser_classes
 from rest_framework.parsers import MultiPartParser
@@ -37,7 +36,7 @@ from apps.common.http import (
 from apps.common.idempotency import parse_idempotency_key
 from apps.common.storage import open_asset
 from apps.literature.arxiv import arxiv_work_id, search_arxiv
-from apps.literature.models import SOURCE_ARXIV, Paper
+from apps.literature.models import SOURCE_ARXIV, ArxivSearchRecord, Paper
 from apps.literature.services import (
     PDF_MEDIA_TYPE,
     delete_paper,
@@ -95,6 +94,7 @@ class PaperPatchSerializer(StrictSerializer):
 
 class ArxivImportSerializer(StrictSerializer):
     arxiv_ids = serializers.ListField(child=serializers.CharField(), allow_empty=False)
+    search_id = serializers.UUIDField(required=False)
 
 
 class ArxivSearchSerializer(StrictSerializer):
@@ -124,6 +124,7 @@ def arxiv_search(request: Any, project_id: Any) -> Response:
         if exc.code != "ARXIV_FETCH_FAILED":
             raise
         raise api_error("SERVICE_UNAVAILABLE", exc.message, retryable=exc.retryable) from exc
+    record = ArxivSearchRecord.objects.create(project=project, criteria=search, candidates=candidates)
     known = {
         arxiv_work_id(source_id)
         for source_id in Paper.objects.filter(
@@ -133,7 +134,13 @@ def arxiv_search(request: Any, project_id: Any) -> Response:
     for candidate in candidates:
         candidate["already_imported"] = arxiv_work_id(candidate["source_id"]) in known
     return success(
-        {"source": "arxiv", "criteria": search, "searched_at": timezone.now(), "candidates": candidates},
+        {
+            "id": str(record.pk),
+            "source": "arxiv",
+            "criteria": search,
+            "searched_at": record.created_at,
+            "candidates": candidates,
+        },
         request=request,
     )
 
@@ -203,7 +210,10 @@ def arxiv_import(request: Any, project_id: Any) -> Response:
     key = parse_idempotency_key(idempotency_header_key(request))
     serializer = ArxivImportSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
-    accepted = import_arxiv(actor, project_id, serializer.validated_data["arxiv_ids"], key)
+    accepted = import_arxiv(
+        actor, project_id, serializer.validated_data["arxiv_ids"], key,
+        search_id=serializer.validated_data.get("search_id"),
+    )
     return success(accepted.as_dto(), request=request, status_code=202)
 
 

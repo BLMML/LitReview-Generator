@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 from urllib.parse import quote
 
@@ -30,6 +31,7 @@ from apps.common.http import (
 )
 from apps.common.idempotency import parse_idempotency_key
 from apps.common.storage import open_asset
+from apps.parsing.evidence import get_evidence_batch
 from apps.projects.selectors import get_owned_project
 from apps.reviews.filenames import export_docx_filename
 from apps.reviews.models import Export, Review, ReviewRevision, ValidationReport
@@ -260,6 +262,46 @@ def review_revision_detail(request: Any, review_id: Any, revision_id: Any) -> Re
     return success(ReviewRevisionSerializer(revision).data, request=request)
 
 
+@api_view(["GET"])
+def review_revision_coverage(request: Any, review_id: Any, revision_id: Any) -> Response:
+    """Count the saved revision's citations against its frozen paper ledger."""
+    actor = require_actor(request)
+    review = _owned_review(actor, review_id)
+    revision = ReviewRevision.objects.filter(pk=revision_id, review=review).first()
+    if revision is None:
+        raise api_error("NOT_FOUND")
+
+    blocks = [block for section in revision.sections for block in section["blocks"]]
+    ids_by_block = [{str(eid) for eid in block.get("evidence_ids", [])} for block in blocks]
+    cited_ids = set().union(*ids_by_block)
+    evidence = get_evidence_batch(revision.run_id, cited_ids)
+    source = {row["id"]: str(row["paper_id"]) for row in evidence}
+    block_counts = Counter(
+        paper_id
+        for evidence_ids in ids_by_block
+        for paper_id in {source[eid] for eid in evidence_ids if eid in source}
+    )
+    papers = [
+        {
+            "paper_id": str(paper_id),
+            "title": title,
+            "parsed": parsed_document_id is not None,
+            "cited_blocks": block_counts[str(paper_id)],
+        }
+        for paper_id, title, parsed_document_id in revision.run.run_papers.order_by("created_at", "id")
+        .values_list("paper_id", "title", "parsed_document_id")
+    ]
+    return success(
+        {
+            "revision_id": str(revision.pk),
+            "papers": papers,
+            "evidence_count": len(source),
+            "unresolved_evidence_count": len(cited_ids - source.keys()),
+        },
+        request=request,
+    )
+
+
 @api_view(["POST", "GET"])
 def review_validations(request: Any, review_id: Any) -> Response:
     """POST 受理核验（202）与 GET 历史核验列表（可按 revision_id 过滤）。"""
@@ -396,6 +438,11 @@ urlpatterns = [
         "reviews/<uuid:review_id>/revisions/<uuid:revision_id>",
         review_revision_detail,
         name="review-revision-detail",
+    ),
+    path(
+        "reviews/<uuid:review_id>/revisions/<uuid:revision_id>/coverage",
+        review_revision_coverage,
+        name="review-revision-coverage",
     ),
     path("reviews/<uuid:review_id>/validations", review_validations, name="review-validations"),
     path("validations/<uuid:validation_id>", validation_detail, name="validation-detail"),

@@ -89,6 +89,8 @@ test('real HTTP: two real papers → analysis → evidence → edit → bound va
   await expect(page.getByRole('button', { name: '核验正文 v1 →' })).toBeDisabled()
   await page.getByRole('button', { name: '保存为新版本 →' }).click()
   await expect(page.getByText('已保存正文 v2。需重新核验新版本。')).toBeVisible()
+  await page.getByText('正文 v2 引用覆盖', { exact: true }).click()
+  await expect(page.getByText(/纳入 2 篇，已解析 2 篇，正文引用 [12] 篇。/)).toBeVisible()
   await page.getByRole('button', { name: '核验正文 v2 →' }).click()
   await expect(page.getByText('此版本仍需人工审阅', { exact: true })).toBeVisible({
     timeout: 90_000,
@@ -108,6 +110,7 @@ test('real HTTP: two real papers → analysis → evidence → edit → bound va
     label: await page.getByLabel('正文版本', { exact: true }).locator('option').last().innerText(),
   })
   await expect(page.getByText(/正在查看历史正文 v1/)).toBeVisible()
+  await expect(page.getByText('正文 v1 引用覆盖', { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: '导出正文 v1 ↓' })).toBeDisabled()
   await page.setViewportSize({ width: 375, height: 900 })
   await page.screenshot({ path: path.join(output, 'review-mobile.png'), fullPage: true })

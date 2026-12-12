@@ -10,7 +10,7 @@ const props = defineProps<{
   papers: Paper[]
   disabled: boolean
 }>()
-const emit = defineEmits<{ import: [ids: string[]] }>()
+const emit = defineEmits<{ import: [ids: string[], searchId: string] }>()
 const terms = ref('')
 const category = ref('')
 const yearFrom = ref<number | ''>('')
@@ -69,8 +69,14 @@ async function search() {
 }
 
 function importSelected() {
-  if (props.disabled || !selectedIds.value.length || selectedIds.value.length > limit.value) return
-  emit('import', selectedIds.value)
+  if (
+    !result.value ||
+    props.disabled ||
+    !selectedIds.value.length ||
+    selectedIds.value.length > limit.value
+  )
+    return
+  emit('import', selectedIds.value, result.value.id)
 }
 </script>
 

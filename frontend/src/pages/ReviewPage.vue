@@ -28,6 +28,7 @@ import {
   type Evidence,
 } from '../types/contracts'
 import ReviewEditor from '../components/ReviewEditor.vue'
+import ReviewCoverage from '../components/ReviewCoverage.vue'
 import ValidationPanel from '../components/ValidationPanel.vue'
 import EvidencePanel from '../components/EvidencePanel.vue'
 import JobPanel from '../components/JobPanel.vue'
@@ -431,6 +432,13 @@ onBeforeUnmount(() => {
             />
           </div>
           <aside class="review-margin">
+            <ReviewCoverage
+              :key="selected.id"
+              :review-id="id"
+              :revision-id="selected.id"
+              :revision="selected.revision_number"
+              :dirty="dirty"
+            />
             <ValidationPanel
               :revision="selected"
               :reports="relevantReports"

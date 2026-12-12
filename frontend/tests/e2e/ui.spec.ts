@@ -462,6 +462,7 @@ test('literature discovery sends the confirmed filters and imports only selected
     await route.fulfill({
       json: {
         data: {
+          id: uid(62),
           source: 'arxiv',
           criteria,
           searched_at: now,
@@ -480,7 +481,10 @@ test('literature discovery sends the confirmed filters and imports only selected
     })
   })
   await page.route('**/imports/arxiv', async (route) => {
-    expect(route.request().postDataJSON()).toEqual({ arxiv_ids: ['1810.04805v2'] })
+    expect(route.request().postDataJSON()).toEqual({
+      arxiv_ids: ['1810.04805v2'],
+      search_id: uid(62),
+    })
     expect(route.request().headers()['idempotency-key']).toBeTruthy()
     await route.fulfill({
       status: 202,

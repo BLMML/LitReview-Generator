@@ -20,6 +20,7 @@ export type {
   Block,
   Section,
   ReviewRevision,
+  ReviewCoverage,
   Review,
   Validation,
   ValidationBlock,

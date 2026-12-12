@@ -10,20 +10,24 @@
 
 from __future__ import annotations
 
+import uuid
+
 import httpx
 import pytest
 from tests.conftest import make_pdf_bytes
 
 from apps.common.http import ApiError
+from apps.jobs.models import Job
 from apps.literature import arxiv
-from apps.literature.models import Paper
+from apps.literature.models import ArxivSearchRecord, Paper
 
 pytestmark = pytest.mark.django_db
 
 
 def test_search_requires_ownership_and_returns_deduplicated_candidates(
-    client_a, client_b, project_a, routed, settings,
+    client_a, client_b, project_a, project_b, routed, settings, monkeypatch,
 ):
+    monkeypatch.setattr("apps.jobs.services.dispatch", lambda job: None)
     settings.MVP_LIMITS = {**settings.MVP_LIMITS, "ARXIV_MIN_INTERVAL_SECONDS": 0}
     path = f"/api/v1/projects/{project_a.pk}/papers/search/arxiv"
     criteria = {"terms": ["self attention", "transformer"], "category": "cs.CL", "year_from": 2015}
@@ -50,6 +54,26 @@ def test_search_requires_ownership_and_returns_deduplicated_candidates(
     first, second = result["candidates"]
     assert first["has_pdf_link"] and first["summary"] == "Real abstract" and first["year"] == 2017
     assert not second["has_pdf_link"] and not Paper.objects.exists()
+    record = ArxivSearchRecord.objects.get(pk=result["id"], project=project_a)
+    assert record.criteria == criteria
+    assert [item["source_id"] for item in record.candidates] == ["1706.00001v2", "1802.00001v1"]
+    selection = {"arxiv_ids": ["1706.00001v2"], "search_id": result["id"]}
+    import_path = f"/api/v1/projects/{project_a.pk}/imports/arxiv"
+    assert client_b.post(
+        f"/api/v1/projects/{project_b.pk}/imports/arxiv", selection, format="json",
+        HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+    ).status_code == 404
+    rejected = client_a.post(
+        import_path, {**selection, "arxiv_ids": ["1802.00001v1"]}, format="json",
+        HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+    )
+    assert rejected.status_code == 400 and not Job.objects.exists()
+    key = str(uuid.uuid4())
+    accepted = client_a.post(import_path, selection, format="json", HTTP_IDEMPOTENCY_KEY=key)
+    replay = client_a.post(import_path, selection, format="json", HTTP_IDEMPOTENCY_KEY=key)
+    assert accepted.status_code == replay.status_code == 202
+    assert accepted.json()["data"] == replay.json()["data"]
+    assert Job.objects.get().frozen_input["search_id"] == result["id"]
     query = httpx.URL(routed.calls[0]).params["search_query"]
     assert 'all:"self" AND all:"attention"' in query
     assert "AND cat:cs.CL AND submittedDate:[201501010000 TO 999912312359]" in query
