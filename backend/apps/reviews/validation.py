@@ -14,9 +14,10 @@ from apps.common.storage import open_asset
 from apps.llm.client import SYSTEM_RULES, call_structured
 from apps.llm.prompt_loader import load_prompt
 from apps.llm.schemas import TASK_VERIFY_BLOCKS, ModelTaskRequest, output_schema, validate_payload
+from apps.reviews.research_evidence import INSUFFICIENT_DISPUTES, dispute_issue
 from apps.reviews.schemas import SectionsValidationError, validate_sections
 
-VALIDATION_VERSION = "review-validation-v2-commentary"
+VALIDATION_VERSION = "review-validation-v3-dispute-consistency"
 VALIDATE_PROMPT = "validate_claims.md"
 # 只有确定的纯承接语允许自动接受 not_applicable，其它情况保守交给人工。
 PURE_TRANSITIONS = frozenset(
@@ -28,6 +29,7 @@ PURE_TRANSITIONS = frozenset(
         "下面讨论学术争议。",
         "下面讨论发展趋势。",
         "以下按研究方向展开。",
+        INSUFFICIENT_DISPUTES,
     }
 )
 
@@ -142,7 +144,10 @@ def validate_structure(revision: Any) -> StructuralFindings:
         from apps.reviews.structure import is_source_structure
 
         if is_source_structure(revision.sections):
-            ground_sections(revision.run, revision.sections)
+            ground_sections(
+                revision.run, revision.sections,
+                research_excerpts=revision.config_snapshot.get("research_excerpts"),
+            )
     except SectionsValidationError as exc:
         issues.append({"block_id": None, "message": str(exc)})
     evidence = evidence_snapshot(revision)
@@ -245,6 +250,9 @@ def validate_claim_support(
             for block in section["blocks"]:
                 for eid in block["evidence_ids"]:
                     source_passages.setdefault(eid, []).append(block["text"])
+    for eid, excerpts in revision.config_snapshot.get("research_excerpts", {}).items():
+        source_passages.setdefault(eid, []).extend(excerpts)
+    disputes = config.get("disputes", [])
     commentary_context = [
         {k: b[k] for k in ("text", "analysis_role", "controversy_number") if k in b}
         for s in revision.sections
@@ -263,6 +271,11 @@ def validate_claim_support(
             "commentary_context": commentary_context
             if commentary and module_by_block[b["block_id"]][0] in COMMENTARY_KEYS
             else [],
+            "structured_dispute": (
+                disputes[b["controversy_number"] - 1]
+                if commentary and 1 <= (b.get("controversy_number") or 0) <= len(disputes)
+                else None
+            ),
             "evidence": [
                 {
                     "evidence_id": eid,
@@ -321,6 +334,11 @@ def validate_claim_support(
             finding = dict(raw)
             finding["issues"] = list(raw["issues"])
             block = next(b for b in batch if b["block_id"] == raw["block_id"])
+            if (
+                block["text"] == INSUFFICIENT_DISPUTES and block["kind"] == "transition"
+                and not block["evidence_ids"]
+            ):
+                finding.update(support="not_applicable", issues=[], suggestion=None, structure_ok=True)
             if finding["support"] == "not_applicable" and (
                 block["kind"] != "transition"
                 or block["evidence_ids"]
@@ -334,6 +352,9 @@ def validate_claim_support(
             if any(e["verification"] == "image_unverified" for e in block["evidence"]):
                 finding["support"] = "uncertain"
                 finding["issues"].append("引用包含未经人工核对的图像转录，需回看原始页面")
+            if block["content_mode"] == "autonomous_commentary" and (issue := dispute_issue(block, disputes)):
+                finding["support"] = "unsupported"
+                finding["issues"].append(issue)
             findings[raw["block_id"]] = finding
     return ClaimFindings([findings[b["block_id"]] for b in blocks])
 

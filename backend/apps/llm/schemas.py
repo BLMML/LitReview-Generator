@@ -115,24 +115,32 @@ def normalize_response(raw: Mapping[str, Any]) -> ModelTaskResult:
 
     结构正确只表示格式符合要求；事实支持仍需证据核验和人工评审。
     """
+    message = "模型响应为空、截断或格式不合法"
     try:
         choices = raw["choices"]
         if not isinstance(choices, list) or len(choices) != 1:
             raise ValueError
         choice = choices[0]
-        if choice["finish_reason"] != "stop":
-            raise ValueError
+        finish = choice["finish_reason"]
         content = choice["message"]["content"]
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError
-        payload = json.loads(content, parse_constant=_reject_constant, object_pairs_hook=_unique_keys)
-        if not isinstance(payload, dict):
-            raise ValueError
         provider_id = raw.get("id")
+        if not isinstance(content, str) and content is not None:
+            raise ValueError
         if provider_id is not None and (not isinstance(provider_id, str) or len(provider_id) > 191):
             raise ValueError
-    except (KeyError, TypeError, ValueError, RecursionError) as exc:
-        raise api_error("MODEL_OUTPUT_INVALID", "模型响应为空、截断或格式不合法") from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise api_error("MODEL_OUTPUT_INVALID", message, {"reason": "response_shape"}) from exc
+    if finish != "stop":
+        reason = "truncated" if finish == "length" else "unexpected_finish"
+        raise api_error("MODEL_OUTPUT_INVALID", message, {"reason": reason})
+    if not content or not content.strip():
+        raise api_error("MODEL_OUTPUT_INVALID", message, {"reason": "empty_content"})
+    try:
+        payload = json.loads(content, parse_constant=_reject_constant, object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError) as exc:
+        raise api_error("MODEL_OUTPUT_INVALID", message, {"reason": "invalid_json"}) from exc
+    if not isinstance(payload, dict):
+        raise api_error("MODEL_OUTPUT_INVALID", message, {"reason": "non_object_json"})
     return ModelTaskResult(payload, provider_id, normalize_usage(raw.get("usage")), "stop", "")
 
 
@@ -214,7 +222,7 @@ def validate_payload(request: ModelTaskRequest, payload: Mapping[str, Any]) -> N
     """任务专属 Schema 与请求白名单；事实支持仍由领域模块核验。"""
     validator = Draft202012Validator(output_schema(request.task_type), format_checker=FormatChecker())
     if not validator.is_valid(payload):
-        raise api_error("MODEL_OUTPUT_INVALID", "模型输出不符合任务 Schema")
+        raise api_error("MODEL_OUTPUT_INVALID", "模型输出不符合任务 Schema", {"reason": "schema_mismatch"})
     evidence = {str(i) for i in request.allowed_evidence_ids}
     papers = {str(i) for i in request.allowed_paper_ids}
 
@@ -247,6 +255,10 @@ def validate_payload(request: ModelTaskRequest, payload: Mapping[str, Any]) -> N
         maximum = request.payload.get("max_blocks", 100)
         if len(payload["blocks"]) > maximum:
             raise api_error("MODEL_OUTPUT_INVALID", "章节 block 数超过请求的冻结上限")
+    if request.task_type == TASK_COMPARE_DISPUTES:
+        maximum = request.payload.get("max_disputes", 50)
+        if len(payload["disputes"]) > maximum:
+            raise api_error("MODEL_OUTPUT_INVALID", "争议候选数超过本次比较上限")
     if request.task_type == TASK_RERANK:
         ids = [r["evidence_id"] for r in payload["results"]]
         if len(ids) != len(set(ids)):

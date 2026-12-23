@@ -19,6 +19,11 @@ const names: Record<Job['kind'], string> = {
   validate_review: '核验正文',
   export_docx: '导出 Word',
 }
+const phase = computed(() => (props.job.stage === 'disputes' ? '争议识别' : props.job.stage))
+const disputeFailure = computed(
+  () =>
+    props.job.kind === 'analyze' && props.job.stage === 'disputes' && props.job.status === 'failed',
+)
 const items = computed(() => {
   const value = props.job.result?.items
   return Array.isArray(value) ? (value as ImportItem[]) : []
@@ -42,7 +47,7 @@ const percent = computed(() =>
       >
     </div>
     <p class="mono small">
-      阶段 {{ job.stage || '等待 worker' }} · {{ job.progress.completed }} /
+      阶段 {{ phase || '等待 worker' }} · {{ job.progress.completed }} /
       {{ job.progress.total ?? '待确定' }} {{ job.progress.unit }}
     </p>
     <div
@@ -60,6 +65,7 @@ const percent = computed(() =>
     <div v-if="job.error" class="notice danger">
       <strong>{{ job.error.message }}</strong
       ><span class="mono small">{{ job.error.code }}</span>
+      <p v-if="disputeFailure">已完成的单篇分析仍可在「分析」页查看。</p>
       <p>
         {{
           job.error.retryable

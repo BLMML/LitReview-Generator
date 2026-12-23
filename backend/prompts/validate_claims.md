@@ -40,6 +40,8 @@
 10. 输入 source_policy=pdf-source-with-commentary-v2 且 content_mode=source_excerpt 时，严格执行逐字原文、模块归属与无主观扩展规则；前五槽顺序是研究背景、研究思路、研究意义、理论基础、国内外研究现状。
 11. content_mode=autonomous_commentary 时允许基于前文 source_passages 的自主分析，不能因为非逐字摘录就拒绝。依据核对必须使用前文 source_passages；完整 evidence 仅供语境核对，不可用其中未进入前文的事实扩展述评。根据 analysis_role 判断：achievement 必须为已完成成果；viewpoint_comparison 必须识别有依据的真实争议，并对比各观点合理性及局限；root_cause 必须区分已证实原因与可能的样本、设计、理论假设差异；research_gap / future_direction / innovation 必须为有依据的空白与研究建议，不可编造实证事实或声称已经创新。参考 commentary_context 判断争议编号对应内容是否相同、至少两个争议是否相互不同；编号不同不等于真实争议不同。任何缺少观点、局限、成因或证据的分析都给出具体 issues；不确定用 uncertain，不默认 supported。
 12. 固定缺失说明“提供的素材中没有该内容。”是缺失占位，不是研究结论。不能根据某一批没有附带证据就认定全部素材都没有该内容；无法判断时标记 uncertain 并提示核对素材覆盖范围。
+13. 争议块必须与 structured_dispute 一致，并引用双方各自的原文。核对正文声称的同一问题、比较条件、方向及分类。条件不同、互补、证据不足均不能支持学术冲突。没有绑定候选或把“可能冲突”升级为确定冲突时，标记 unsupported。结果表需分别核对正确题数、单方独占正确题数与按另一评分口径占优的题数，三者不可互换。
+14. 核验研究空白与设想时，区分引用已经报告的结果、当前材料未覆盖的条件和作者拟验证的假设。把已验证结果描述为尚未检验，或把本稿未覆盖扩大为全领域空白，均须指出并标为 unsupported 或 uncertain。
 
 ## 4. 输出结构（严格 JSON）
 

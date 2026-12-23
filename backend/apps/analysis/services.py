@@ -25,12 +25,14 @@ import logging
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import combinations
 from typing import Any
 
 from django.conf import settings
 from django.db import transaction
 
 from apps.analysis.batching import BATCH_REVISION, comparison_batches, input_bound, paper_batches
+from apps.analysis.cross_topic import DIRECT_RESPONSE_POLICY, pair_coverage
 from apps.analysis.models import (
     REVIEW_STATUS_PENDING,
     RUN_CANCELLED,
@@ -245,6 +247,7 @@ def _build_config_snapshot() -> dict[str, Any]:
         "temperature": 0,
     }
     return {
+        "llm_mode": settings.LLM_MODE,
         "parsing": effective_config(None),
         "extraction": {
             "PAPER_TEMPLATE_VERSION": extract_prompt.version,
@@ -272,6 +275,7 @@ def _build_config_snapshot() -> dict[str, Any]:
             "max_papers_per_topic": int(settings.DISPUTES_MAX_PAPERS_PER_TOPIC),
             "batch_revision": BATCH_REVISION,
             "candidate_policy": "analysis-cited-evidence-v1",
+            "pair_selection": DIRECT_RESPONSE_POLICY,
             "input_token_bound": int(settings.LLM_MAX_INPUT_TOKENS),
             "model_config": dict(model_config),
         },
@@ -536,6 +540,14 @@ def _current_attempt_owns(job: Job, context: ExecutionContext) -> bool:
 
 def _frozen_config(run: AnalysisRun) -> Mapping[str, Any]:
     snapshot = run.config_snapshot or {}
+    expected_mode = snapshot.get("llm_mode")
+    if expected_mode is not None and expected_mode != settings.LLM_MODE:
+        raise api_error(
+            "SERVICE_UNAVAILABLE",
+            "提交分析时的模型模式与后台 worker 不一致。统一 Web 和 worker 的 LLM_MODE 后重试。",
+            {"expected_mode": expected_mode, "worker_mode": settings.LLM_MODE},
+            retryable=True,
+        )
     parsing_config = snapshot.get("parsing")
     extraction = snapshot.get("extraction")
     index_stage = snapshot.get("index")
@@ -1173,6 +1185,13 @@ def _save_topics(context: ExecutionContext, run: AnalysisRun, validated: Mapping
 
 
 # ── disputes 阶段 ─────────────────────────────────────────────
+@dataclass(frozen=True)
+class _ResponseTopic:
+    paper_ids: list[str]
+    response_evidence_ids: tuple[str, ...]
+    name: str = "跨主题直接学术回应（仅作为待比较线索）"
+
+
 def _stage_disputes(
     context: ExecutionContext,
     run: AnalysisRun,
@@ -1194,7 +1213,17 @@ def _stage_disputes(
     collected: list[dict[str, Any]] = []
     seen = set()
     bound = int(settings_for_disputes.get("input_token_bound", settings.LLM_MAX_INPUT_TOKENS))
-    for position, topic in enumerate(topics):
+    coverage = None
+    groups: list[Topic | _ResponseTopic] = list(topics)
+    if settings_for_disputes.get("pair_selection") == DIRECT_RESPONSE_POLICY:
+        scope = _run_scope(run, config_snapshot=config_snapshot)
+        coverage = pair_coverage(run, topics, scope.allowed_paper_ids)
+        response_groups = [
+            _ResponseTopic(row["paper_ids"], (row["evidence_id"],))
+            for row in coverage if row["reason"] == "direct_response"
+        ]
+        groups = [*response_groups, *groups]
+    for position, topic in enumerate(groups):
         context.ensure_not_cancelled()
         member_ids = list(dict.fromkeys(str(value) for value in (topic.paper_ids or [])))
         if len(member_ids) < 2:
@@ -1205,6 +1234,7 @@ def _stage_disputes(
             member_ids,
             all_scope,
             cited_only=settings_for_disputes.get("candidate_policy") == "analysis-cited-evidence-v1",
+            response_evidence_ids=getattr(topic, "response_evidence_ids", ()),
         )
         by_id = {item["paper_id"]: item for item in candidates}
 
@@ -1223,7 +1253,7 @@ def _stage_disputes(
         for number, batch in enumerate(batches):
             context.ensure_not_cancelled()
             identity = None if len(batches) == 1 else f"batch:{number}:{_fingerprint(batch)}"
-            found = _compare_topic(
+            found = _compare_with_pair_recovery(
                 context,
                 run,
                 topic,
@@ -1231,7 +1261,7 @@ def _stage_disputes(
                 settings_for_disputes,
                 position,
                 config_snapshot,
-                **({"batch_identity": identity} if identity else {}),
+                batch_identity=identity,
             )
             for item in found:
                 fingerprint = _fingerprint(item)
@@ -1241,13 +1271,52 @@ def _stage_disputes(
                         collected.append(item)
 
     # 全部主题都成功后才替换；此刻才第一次动数据库
-    return _save_disputes(context, run, collected)
+    return _save_disputes(context, run, collected, coverage=coverage)
+
+
+def _compare_with_pair_recovery(
+    context: ExecutionContext,
+    run: AnalysisRun,
+    topic: Topic | _ResponseTopic,
+    batch: Sequence[str],
+    config: Mapping[str, Any],
+    position: int,
+    config_snapshot: Mapping[str, Any],
+    *,
+    batch_identity: str | None,
+) -> list[dict[str, Any]]:
+    try:
+        return _compare_topic(
+            context, run, topic, batch, config, position, config_snapshot,
+            **({"batch_identity": batch_identity} if batch_identity else {}),
+        )
+    except ApiError as exc:
+        if exc.code != "MODEL_OUTPUT_INVALID":
+            raise
+    except SchemaValidationError:
+        # Domain validation also checks that each citation belongs to its own side.
+        pass
+
+    logger.info(
+        "争议批次输出无效，按论文对恢复 run=%s topic_position=%s size=%s", run.id, position, len(batch)
+    )
+    compact = {**config, "max_disputes": 1}
+    recovered = []
+    for pair in combinations(batch, 2):
+        context.ensure_not_cancelled()
+        recovered.extend(
+            _compare_topic(
+                context, run, topic, pair, compact, position, config_snapshot,
+                batch_identity=f"pair-recovery-v1:{_fingerprint(sorted(pair))}",
+            )
+        )
+    return recovered
 
 
 def _compare_topic(
     context: ExecutionContext,
     run: AnalysisRun,
-    topic: Topic,
+    topic: Topic | _ResponseTopic,
     member_ids: Sequence[str],
     settings_for_disputes: Mapping[str, Any],
     position: int = 0,
@@ -1268,12 +1337,16 @@ def _compare_topic(
         member_ids,
         scope,
         cited_only=settings_for_disputes.get("candidate_policy") == "analysis-cited-evidence-v1",
+        response_evidence_ids=getattr(topic, "response_evidence_ids", ()),
     )
     parameters = _comparison_parameters(run, topic, candidates, settings_for_disputes)
     evidence_by_paper = {
         item["paper_id"]: {e["evidence_id"] for e in item["evidence"]} for item in candidates
     }
-    scope = _RunScope(set(member_ids), evidence_by_paper, scope.max_topics, scope.max_disputes)
+    scope = _RunScope(
+        set(member_ids), evidence_by_paper, scope.max_topics,
+        min(scope.max_disputes, parameters["max_disputes"]),
+    )
     prompt = load_prompt(COMPARE_DISPUTES_PROMPT, parameters, task_type=TASK_COMPARE_DISPUTES)
     _require_frozen_version(prompt.version, settings_for_disputes["template_version"], "争议比较")
 
@@ -1313,7 +1386,7 @@ def _comparison_parameters(run, topic, candidates, config):
 
 
 def _save_disputes(
-    context: ExecutionContext, run: AnalysisRun, disputes: Sequence[Mapping[str, Any]]
+    context: ExecutionContext, run: AnalysisRun, disputes: Sequence[Mapping[str, Any]], *, coverage=None
 ) -> list[Dispute]:
     """在**一个**受租约保护的事务里整体替换本 Run 的自动争议候选。
 
@@ -1339,6 +1412,20 @@ def _save_disputes(
             )
             for item in disputes
         ]
+        if coverage is not None:
+            compared = {}
+            for item in disputes:
+                pair = tuple(sorted((item["left_paper_id"], item["right_paper_id"])))
+                compared[pair] = compared.get(pair, 0) + 1
+            snapshot = {
+                **run.config_snapshot,
+                "dispute_comparison_audit": [
+                    {**row, "saved_candidates": compared.get(tuple(row["paper_ids"]), 0)}
+                    for row in coverage
+                ],
+            }
+            AnalysisRun.objects.filter(pk=run.pk).update(config_snapshot=snapshot)
+            run.config_snapshot = snapshot
     return created
 
 
@@ -1538,7 +1625,8 @@ def _analysis_payload(run: AnalysisRun) -> list[dict[str, Any]]:
 
 
 def _candidate_papers(
-    run: AnalysisRun, member_ids: Sequence[str], scope: _RunScope, *, cited_only=False
+    run: AnalysisRun, member_ids: Sequence[str], scope: _RunScope, *, cited_only=False,
+    response_evidence_ids=(),
 ) -> list[dict[str, Any]]:
     """争议比较的候选：主题成员的要素 + 带 evidence_id 的原文片段。
 
@@ -1577,7 +1665,9 @@ def _candidate_papers(
     for paper_id in member_ids:
         if paper_id not in scope.allowed_paper_ids:
             continue
-        cited = _cited_evidence(analyses.get(paper_id, {})) if cited_only else set()
+        cited = set(response_evidence_ids)
+        if cited_only:
+            cited.update(_cited_evidence(analyses.get(paper_id, {})))
         result.append(
             {
                 "paper_id": paper_id,

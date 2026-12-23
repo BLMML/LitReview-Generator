@@ -152,7 +152,34 @@ def test_semantic_findings_require_review(client_a, generated, monkeypatch, supp
     report, job_id = finish_validation(client_a, generated, monkeypatch, support=support)
     assert report.result == "needs_review" and report.structure_passed is True
     assert Job.objects.get(pk=job_id).status == "succeeded"
-    assert all(b["support"] != "not_applicable" for b in report.blocks)
+    limitations = next(s for s in generated.revision.sections if s["section_key"] == "limitations")
+    assert [b["block_id"] for b in report.blocks if b["support"] == "not_applicable"] == [
+        limitations["blocks"][0]["block_id"]
+    ]
+
+
+def test_unbound_dispute_overrides_model_support(client_a, generated, monkeypatch):
+    sections = copy.deepcopy(generated.revision.sections)
+    achievements, limitations = sections[5:7]
+    fake_dispute = {
+        **achievements["blocks"][0],
+        "block_id": str(uuid.uuid4()),
+        "analysis_role": "viewpoint_comparison",
+        "controversy_number": 1,
+        "text": "争议一：两篇论文得出了互相矛盾的结论。",
+    }
+    limitations["blocks"] = [fake_dispute]
+    response = client_a.post(
+        f"/api/v1/reviews/{generated.review.id}/revisions",
+        {"base_revision_number": generated.revision.revision_number, "sections": sections},
+        format="json",
+    )
+    assert response.status_code == 201, response.json()
+    generated.revision = ReviewRevision.objects.get(pk=response.json()["data"]["id"])
+    report, _ = finish_validation(client_a, generated, monkeypatch)
+    assert report.result == "needs_review"
+    block = next(b for b in report.blocks if b["block_id"] == fake_dispute["block_id"])
+    assert block["support"] == "unsupported"
 
 
 def test_model_structure_error_blocks_export(client_a, generated, monkeypatch):

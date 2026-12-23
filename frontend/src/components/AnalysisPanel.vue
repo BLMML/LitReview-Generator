@@ -27,6 +27,7 @@ const years = computed(() =>
 const fields = computed(() => {
   const a = props.analysis
   if (!a) return []
+  if (a.model_mode === 'mock') return [['模拟摘录', [a.summary]]] as [string, EvidenceText[]][]
   return [
     ['研究问题', [a.research_question]],
     ['研究对象', [a.research_object]],
@@ -121,6 +122,10 @@ const classifications = {
         <span class="mono">PAPER NOTES</span>
       </div>
       <h3>{{ paperTitle(analysis.paper_id) }}</h3>
+      <p v-if="analysis.model_mode === 'mock'" class="notice warning">
+        本次快照使用模拟模型，只保留原文摘录。使用正式模型重新分析后，可查看提取的研究要素。
+      </p>
+      <p v-else-if="analysis.model_mode === 'real'" class="footnote">由正式模型提取</p>
       <div v-for="[label, values] in fields" :key="label" class="analysis-field">
         <h4>{{ label }}</h4>
         <p v-if="!values.length" class="muted">未提取到该项</p>

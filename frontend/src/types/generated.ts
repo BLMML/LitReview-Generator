@@ -75,6 +75,7 @@ export type PaperAnalysis = {
   id: string
   run_id: string
   paper_id: string
+  model_mode: 'mock' | 'real' | null
   research_question: EvidenceText
   research_object: EvidenceText
   methods: Array<EvidenceText>

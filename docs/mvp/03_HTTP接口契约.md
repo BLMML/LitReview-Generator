@@ -130,7 +130,7 @@ DELETE 要求会话、CSRF、资源归属及项目空闲；越权 / 不存在为
 
 证据列表允许旧 Run，只读已完整发布的解析产物；论文尚未解析成功时返回 RESULT_NOT_READY。paper_id 必须在该 Run 内；页码超过该论文真实页数返回 VALIDATION_ERROR，合法但无可用片段的页面返回空数组。编辑器用此接口按页选取证据，不能要求用户猜测 UUID，也不能强迫为旧草稿重新调用付费检索。
 
-Run 非 ready 时单篇已成功产物与证据可读；尚不存在的单篇分析返回 409 RESULT_NOT_READY，主题 / 争议列表在 Run 非 ready 时返回同码。旧 Run 可读。修改争议要求 Run ready 且非 stale；只允许修改 review_status/review_note，不能覆盖自动 classification。成功修改递增 Dispute.version 与 Run.analysis_revision。
+Run 非 ready 时单篇已成功产物与证据可读；尚不存在的单篇分析返回 409 RESULT_NOT_READY，主题 / 争议列表在 Run 非 ready 时返回同码。单篇分析的 `model_mode` 来自成功提取的调用账本，值为 `mock`、`real` 或未知时的 `null`。新 Run 冻结提交时的模型模式，worker 模式不一致时标记为可重试的 `SERVICE_UNAVAILABLE`。旧 Run 可读。修改争议要求 Run ready 且非 stale；只允许修改 review_status/review_note，不能覆盖自动 classification。成功修改递增 Dispute.version 与 Run.analysis_revision。
 
 EvidenceDTO：`id/run_id/paper_id/parsed_document_id/page_number/section/element_type/text/locator/verification/file_url`。element_type=`text|table|formula|figure_caption`；locator 含 granularity=`page|region` 及可空 bbox，bbox 若存在是归一化左上原点 `[x0,y0,x1,y1]`；verification=`text_matched|image_unverified|human_verified`。不可把页级定位渲染成已精确高亮。展示 image_unverified 时明确是视觉转录待核对。
 

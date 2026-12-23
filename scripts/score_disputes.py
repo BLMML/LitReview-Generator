@@ -20,14 +20,17 @@ def _ratio(numerator: int, denominator: int) -> float | None:
     return numerator / denominator if denominator else None
 
 
-def score(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Expected input is one row per pair, with final adjudication and three predictions."""
+def score(
+    rows: list[dict[str, Any]], *, methods: tuple[str, ...] = METHODS
+) -> dict[str, Any]:
+    """Expected input is one row per pair, with final adjudication and every method prediction."""
     if not isinstance(rows, list):
         raise ValueError("评测数据必须是数组")
     seen = set()
     exclusions = []
-    counts = {method: Counter() for method in METHODS}
-    errors = {method: [] for method in METHODS}
+    condition_difference_cases = 0
+    counts = {method: Counter() for method in methods}
+    errors = {method: [] for method in methods}
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("每个论文组合必须是对象")
@@ -38,13 +41,15 @@ def score(rows: list[dict[str, Any]]) -> dict[str, Any]:
         truth, predictions = row.get("truth"), row.get("predictions")
         if not isinstance(truth, str) or truth not in LABELS:
             raise ValueError(f"{case_id} 缺少有效的人工裁决")
-        if not isinstance(predictions, dict) or set(predictions) != set(METHODS):
-            raise ValueError(f"{case_id} 必须显式登记 A、B、C 的预测")
+        if not isinstance(predictions, dict) or set(predictions) != set(methods):
+            raise ValueError(f"{case_id} 必须显式登记全部方法的预测")
         if any(not isinstance(p, str) or p not in LABELS | {MISSED} for p in predictions.values()):
             raise ValueError(f"{case_id} 存在无效预测")
         if truth == EVIDENCE_INSUFFICIENT:
             exclusions.append(case_id)
             continue
+        if truth == DIFFERENT_CONDITIONS:
+            condition_difference_cases += 1
         for method, prediction in predictions.items():
             if prediction == CONFLICT:
                 error_type = "tp" if truth == CONFLICT else "fp"
@@ -70,11 +75,15 @@ def score(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "accuracy": _ratio(tp + tn, tp + fp + fn + tn),
             "false_positive_rate": _ratio(fp, fp + tn),
             "condition_difference_fp": counter["condition_difference_fp"],
+            "condition_difference_false_positive_rate": _ratio(
+                counter["condition_difference_fp"], condition_difference_cases
+            ),
             "errors": errors[method],
         }
     return {
         "total_cases": len(rows),
         "scored_cases": len(rows) - len(exclusions),
+        "condition_difference_cases": condition_difference_cases,
         "excluded_insufficient_evidence": exclusions,
         "methods": results,
     }

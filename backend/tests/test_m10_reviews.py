@@ -54,6 +54,10 @@ REVIEW_QUESTION = "Does attention improve sequence modelling accuracy on small-s
 # 本文件的用例都需要真实提交，因此统一 `transaction=True`。
 @pytest.fixture
 def run_ready(client_a, project_a, monkeypatch):
+    return make_review_run(client_a, project_a, monkeypatch, {name: REVIEW_PAGES for name in ("alpha", "beta")})
+
+
+def make_review_run(client_a, project_a, monkeypatch, review_paper_pages):
     """含两篇已解析、已抽取论文的 `ready` Run。
 
     刻意**不跑整条 M07/M09 流水线**：M10 需要的只是它产出的那套状态
@@ -77,10 +81,10 @@ def run_ready(client_a, project_a, monkeypatch):
 
     monkeypatch.setattr("apps.jobs.services.dispatch", lambda job: None)
     papers = []
-    for name in ("alpha", "beta"):
+    for name, pages in review_paper_pages.items():
         reply = client_a.post(
             f"/api/v1/projects/{project_a.pk}/papers/upload",
-            {"file": make_text_pdf_file([f"{name} {page}" for page in REVIEW_PAGES], name=f"{name}.pdf")},
+            {"file": make_text_pdf_file([f"{name} {page}" for page in pages], name=f"{name}.pdf")},
             format="multipart",
             HTTP_IDEMPOTENCY_KEY=str(_uuid.uuid4()),
         )
@@ -310,7 +314,9 @@ def test_create_review_rejects_unknown_fields(client_a, run_ready, monkeypatch):
 
 
 # ── 2. 生成 ───────────────────────────────────────────────────
-def test_generation_produces_five_ordered_sections(client_a, run_ready, monkeypatch):
+def test_generation_keeps_eight_sections_when_there_is_no_supported_dispute(client_a, run_ready, monkeypatch):
+    from apps.reviews.research_evidence import INSUFFICIENT_DISPUTES
+
     monkeypatch.setattr("apps.jobs.services.dispatch", lambda job: None)
     calls: list = []
     _patch_sections(monkeypatch, calls=calls)
@@ -323,12 +329,67 @@ def test_generation_produces_five_ordered_sections(client_a, run_ready, monkeypa
     assert [section["section_key"] for section in revision.sections] == list(SECTION_KEYS)
     assert revision.content_hash
     assert revision.analysis_revision == review.analysis_revision
-    assert len(calls) == len(SECTION_KEYS), "每节应各调用一次模型"
-    assert [call.payload["section_key"] for call in calls] == list(SECTION_KEYS)
+    called_sections = [call.payload["section_key"] for call in calls]
+    assert called_sections == [key for key in SECTION_KEYS if key != "limitations"]
+    limitations = next(s for s in revision.sections if s["section_key"] == "limitations")
+    assert [(b["kind"], b["text"], b["evidence_ids"]) for b in limitations["blocks"]] == [
+        ("transition", INSUFFICIENT_DISPUTES, [])
+    ]
 
     job = Job.objects.get(pk=accepted["job_id"])
     assert job.status == "succeeded", job.error
     assert job.result["revision_number"] == 1
+
+
+def test_one_supported_candidate_keeps_both_sides_and_insufficiency_notice(client_a, run_ready, monkeypatch):
+    import json
+
+    from apps.analysis.models import Dispute
+    from apps.reviews.research_evidence import INSUFFICIENT_DISPUTES
+
+    left, right = list(run_ready.run_papers.all())
+    ids = [
+        str(EvidenceChunk.objects.filter(parsed_document_id=paper.parsed_document_id).order_by("ordinal").first().id)
+        for paper in (left, right)
+    ]
+    claims = {
+        "left_claim": {"value": "在所测条件下效果提升。", "evidence_ids": [ids[0]]},
+        "right_claim": {"value": "在所测条件下效果下降。", "evidence_ids": [ids[1]]},
+    }
+    for classification, status in (
+        ("different_conditions", "confirmed"),
+        ("possible_conflict", "rejected"),
+        ("possible_conflict", "pending"),
+    ):
+        Dispute.objects.create(
+            run=run_ready, left_paper_id=left.paper_id, right_paper_id=right.paper_id,
+            classification=classification, review_status=status, **claims,
+        )
+
+    def write(request, allowed):
+        section = request.payload["section_key"]
+        payload = _section_payload(section, allowed)
+        if section == "limitations":
+            candidates = json.loads(request.payload["dispute_context"])["allowed"]
+            assert [(c["number"], c["review_status"]) for c in candidates] == [(1, "pending")]
+            payload["blocks"] = [{**b, "evidence_ids": ids} for b in payload["blocks"][:2]]
+        return payload
+
+    _patch_sections(monkeypatch, override=write)
+    accepted = _create_review(client_a, run_ready).json()["data"]
+    _, revision = _generate(client_a, accepted["resource_id"], accepted["job_id"])
+    section = next(s for s in revision.sections if s["section_key"] == "limitations")
+    notice, comparison, cause = section["blocks"]
+    assert notice["text"] == INSUFFICIENT_DISPUTES
+    assert comparison["controversy_number"] == cause["controversy_number"] == 1
+    assert comparison["evidence_ids"] == cause["evidence_ids"] == ids
+    audit = revision.config_snapshot["dispute_audit"]
+    assert {value["reason"] for value in audit.values()} == {
+        "classification_ineligible", "review_rejected", "drafted"
+    }
+    assert next(value for value in audit.values() if value["reason"] == "drafted")["block_ids"] == [
+        comparison["block_id"], cause["block_id"]
+    ]
 
 
 def test_block_ids_are_assigned_by_backend(client_a, run_ready, monkeypatch):

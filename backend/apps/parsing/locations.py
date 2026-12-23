@@ -9,11 +9,13 @@ positions. No model-generated positions are accepted.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from functools import lru_cache
 from itertools import groupby
 from threading import Lock
 
 from apps.common.storage import resolve_storage_key
+from apps.parsing.quote_text import find_quote, sentence_end_is_abbreviation, sentence_spans, standalone_quote
 
 LOCATION_REVISION = "pdf-geometric-lines-v1"
 _PDF_LOCK = Lock()
@@ -93,25 +95,30 @@ def _read_page_lines(storage_key, page_number):
         document.close()
 
 
-def locate_quote(asset, page_number, quote):
+def locate_quote(asset, page_number, quote, *, require_complete=True):
     """Return canonical source wording and all covered paragraph/line spans.
 
     Whitespace is used only for matching. The returned wording is rebuilt
     from the PDF, so a model cannot change word boundaries by changing spaces.
     """
     lines = page_lines(asset.storage_key, asset.sha256, page_number)
-    characters, positions = [], []
+    offsets, page_parts = [], []
+    position = 0
     for index, line in enumerate(lines):
-        for offset, char in enumerate(line["text"]):
-            if not char.isspace():
-                characters.append(char)
-                positions.append((index, offset))
+        if index:
+            separator = "\n" if lines[index - 1]["paragraph"] == line["paragraph"] else "\n\n"
+            page_parts.append(separator)
+            position += len(separator)
+        offsets.append(position)
+        page_parts.append(line["text"])
+        position += len(line["text"])
+    matched = find_quote("".join(page_parts), quote)
     needle = compact(quote)
-    start = "".join(characters).find(needle) if needle else -1
-    if start < 0:
+    if not matched:
         raise ValueError("正文无法匹配 PDF 文本层，不能生成可靠的段行出处")
-    first, first_offset = positions[start]
-    last, last_offset = positions[start + len(needle) - 1]
+    first = bisect_right(offsets, matched.start) - 1
+    last = bisect_right(offsets, matched.end - 1) - 1
+    first_offset, last_offset = matched.start - offsets[first], matched.end - 1 - offsets[last]
     paragraph_start = first_offset == 0 and (
         first == 0 or lines[first - 1]["paragraph"] != lines[first]["paragraph"]
     )
@@ -133,6 +140,7 @@ def locate_quote(asset, page_number, quote):
     prefix = prefix.rstrip("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳⁰¹²³⁴⁵⁶⁷⁸⁹").rstrip("”’\"')）】")
     sentence_start = prefix.endswith(tuple("。！？!?")) or (
         prefix.endswith(".")
+        and not sentence_end_is_abbreviation(prefix)
         and (
             prefix != before_footnotes
             or first_offset == 0
@@ -140,7 +148,9 @@ def locate_quote(asset, page_number, quote):
         )
     )
     sentence_end = needle.rstrip("”’\"')）】").endswith(tuple("。！？.!?"))
-    if not (paragraph_start or sentence_start) or not (sentence_end or paragraph_end):
+    if require_complete and (
+        not (paragraph_start or sentence_start) or not (sentence_end or paragraph_end)
+    ):
         raise ValueError("正文必须保留完整句子或段落，不得截去否定、条件或结论的一部分")
     pieces, spans = [], []
     for index in range(first, last + 1):
@@ -157,7 +167,7 @@ def locate_quote(asset, page_number, quote):
             and value[:1].isalnum()
         ):
             pieces.append(" ")
-        pieces.append(value)
+        pieces.append(value.replace("\ufffe", ""))
         if spans and spans[-1]["paragraph"] == item["paragraph"]:
             spans[-1]["line_end"] = item["line"]
         else:
@@ -172,7 +182,7 @@ def locate_quote(asset, page_number, quote):
     return "".join(pieces), spans
 
 
-SOURCE_QUOTE_REVISION = "complete-pdf-passages-v1"
+SOURCE_QUOTE_REVISION = "complete-pdf-passages-v3"
 
 
 def quotable_passages(asset, page_number, chunk_text, *, maximum=600):
@@ -182,27 +192,16 @@ def quotable_passages(asset, page_number, chunk_text, *, maximum=600):
     then require the complete passage to belong to the selected evidence chunk.
     Never shorten a clause to make it fit the character limit.
     """
-    available = compact(chunk_text)
     result, seen = [], set()
     lines = page_lines(asset.storage_key, asset.sha256, page_number)
     first_sentence_paragraph = True
     for _paragraph, grouped in groupby(lines, key=lambda line: line["paragraph"]):
         paragraph_lines = list(grouped)
         text = "\n".join(line["text"] for line in paragraph_lines)
-        # Punctuation allows whole sentences; a short complete paragraph is also
-        # offered. Final verification below uses the same citation locator.
-        stops = list(
-            re.finditer(
-                r"[。！？!?]+[”’\"')）】]*|(?<!\d)\.(?!\d)[”’\"')）】]*(?=\s|$)",
-                text,
-            )
-        )
-        if not stops:
+        text = re.sub(r"^(?:摘要|abstract)\s*[:：]\s*", "", text, flags=re.IGNORECASE)
+        pieces = [text[a:b] for a, b in sentence_spans(text)]
+        if not pieces:
             continue
-        pieces, start = [], 0
-        for stop in stops:
-            pieces.append(text[start : stop.end()].strip())
-            start = stop.end()
         ambiguous_start = (
             page_number > 1 and first_sentence_paragraph and not paragraph_lines[0].get("indented", False)
         )
@@ -211,25 +210,17 @@ def quotable_passages(asset, page_number, chunk_text, *, maximum=600):
         # Use only later complete sentences instead of assuming its start is intact.
         if ambiguous_start:
             pieces = pieces[1:]
-        candidates = (
-            [text]
-            if not ambiguous_start and stops[-1].end() == len(text.rstrip()) and len(compact(text)) <= maximum
-            else []
-        )
-        candidates.extend(piece for piece in pieces if len(compact(piece)) <= maximum)
-        current = ""
-        for piece in pieces:
-            combined = (current + "\n" + piece).strip() if current else piece
-            if current and len(compact(combined)) > maximum:
-                candidates.append(current)
-                current = ""
-            if len(compact(piece)) <= maximum:
-                current = (current + "\n" + piece).strip() if current else piece
-        if current:
-            candidates.append(current)
+        candidates = list(pieces)
+        # Keep the antecedent when a following sentence refers to "this assumption", etc.
+        candidates.extend("\n".join(pieces[i:i + 2]) for i in range(len(pieces) - 1))
+        if len(pieces) > 2:
+            candidates.append("\n".join(pieces))
         for candidate in candidates:
             needle = compact(candidate)
-            if not needle or needle not in available or needle in seen:
+            if (
+                len(needle) > maximum or needle in seen or not standalone_quote(candidate)
+                or not find_quote(chunk_text, candidate)
+            ):
                 continue
             try:
                 original, _positions = locate_quote(asset, page_number, candidate)

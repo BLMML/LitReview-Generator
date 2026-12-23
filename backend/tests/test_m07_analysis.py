@@ -32,6 +32,8 @@ from apps.analysis.models import (
 )
 from apps.analysis.schemas import SchemaValidationError, validate_paper_analysis
 from apps.common.http import ApiError
+from apps.jobs.models import Job
+from apps.llm.models import ModelCall
 
 pytestmark = pytest.mark.django_db
 
@@ -293,6 +295,35 @@ def test_run_paper_snapshot_keeps_original_metadata(client_a, project_a, two_pap
 
 
 # ── 4. 成功路径 ───────────────────────────────────────────────
+def test_mixed_web_and_worker_modes_fail_before_model_call(client_a, project_a, two_papers, settings):
+    settings.LLM_MODE = "real"
+    accepted = _create_run(client_a, project_a).json()["data"]
+    settings.LLM_MODE = "mock"
+    run = _run_pipeline(accepted["job_id"])
+
+    assert run.status == RUN_FAILED
+    error = Job.objects.get(pk=accepted["job_id"]).error
+    assert error["code"] == "SERVICE_UNAVAILABLE" and error["retryable"]
+    assert error["details"] == {"expected_mode": "real", "worker_mode": "mock", "run_id": str(run.pk)}
+    assert not ModelCall.objects.exists() and not PaperAnalysis.objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_analysis_reports_actual_model_mode_for_legacy_snapshot(client_a, project_a, two_papers):
+    accepted = _create_run(client_a, project_a).json()["data"]
+    run = AnalysisRun.objects.get(pk=accepted["resource_id"])
+    del run.config_snapshot["llm_mode"]
+    run.save(update_fields=["config_snapshot"])
+    run = _run_pipeline(accepted["job_id"])
+    assert run.status == "ready"
+
+    dto = client_a.get(
+        f"/api/v1/runs/{run.id}/papers/{two_papers[0]['id']}/analysis"
+    ).json()["data"]
+    assert dto["model_mode"] == "mock"
+    assert dto["summary"]["value"].startswith("模拟摘录")
+
+
 def test_pipeline_parses_extracts_and_exposes_analysis(client_a, project_a, two_papers, monkeypatch):
     """两篇都成功：回填解析产物、保存单篇分析，且可通过 API 读回。"""
     _patch_extractor(monkeypatch, _extract_payload)

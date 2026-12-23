@@ -76,6 +76,8 @@ def is_source_structure(sections):
 
 def commentary_notices(sections, findings=None):
     """Coverage checks are mechanical; academic support still requires semantic validation."""
+    from apps.reviews.research_evidence import INSUFFICIENT_DISPUTES
+
     if not is_commentary_structure(sections):
         return []
     by_key = {s["section_key"]: s["blocks"] for s in sections}
@@ -103,7 +105,10 @@ def commentary_notices(sections, findings=None):
         if b.get("analysis_role") == "root_cause" and usable(b)
     }
     notices = []
-    if len((comparisons & causes) - {None}) < 2:
+    if (
+        len((comparisons & causes) - {None}) < 2
+        and not any(b["text"] == INSUFFICIENT_DISPUTES for b in by_key["limitations"])
+    ):
         notices.append(INSUFFICIENT_COMMENTARY)
     roles = {b.get("analysis_role") for key in COMMENTARY_KEYS for b in by_key[key] if usable(b)}
     labels = {

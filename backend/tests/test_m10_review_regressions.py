@@ -133,10 +133,11 @@ def test_target_chars_changes_generation_instruction(client_a, run_ready, monkey
         assert accepted.status_code == 202, accepted.json()
         context = claim_execution(accepted.json()["data"]["job_id"])
         services.generate_review(context, accepted.json()["data"]["resource_id"])
-    assert len(calls) == 2 * len(SECTION_KEYS)
-    first = [request.payload for request in calls[: len(SECTION_KEYS)]]
-    second = [request.payload for request in calls[len(SECTION_KEYS) :]]
-    assert first != second, "2000 与 4000 字目标产生完全相同的五节生成指令"
+    model_sections = len(SECTION_KEYS) - 1
+    assert len(calls) == 2 * model_sections
+    first = [request.payload for request in calls[:model_sections]]
+    second = [request.payload for request in calls[model_sections:]]
+    assert first != second, "2000 与 4000 字目标产生了相同的生成指令"
 
 
 def test_internal_retrieval_uses_review_frozen_model_config(accepted, monkeypatch, settings):
@@ -349,7 +350,7 @@ def test_retrieval_and_writing_parameters_stay_frozen(accepted, monkeypatch, set
     settings.RETRIEVAL_RERANK_MAX_CANDIDATES = 1
     settings.MVP_LIMITS = {**settings.MVP_LIMITS, "RETRIEVAL_QUERY_MAX": 1}
     services.generate_review(context, review.pk)
-    assert len(writing_calls) == len(SECTION_KEYS)
+    assert len(writing_calls) == len(SECTION_KEYS) - 1
     for request in writing_calls:
         key = request.payload["section_key"]
         assert request.payload["section_requirement"] == frozen["section_requirements"][key]

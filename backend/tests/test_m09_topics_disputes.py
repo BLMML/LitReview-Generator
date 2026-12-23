@@ -6,7 +6,7 @@
    全部成功后 `Run.ready` 与 `Job.succeeded` 在同一事务提交；
 2. index 阶段发布 Run 专属索引产物与 manifest，且检索优先复用它；
 3. 主题：多归属合法、成员至少 1 篇、允许未归类、证据须来自成员之内；
-4. 争议：左右必须不同、都在本 Run 且**在同一主题内**、两侧证据分别属于对应论文、
+4. 争议：左右必须不同、都在本 Run，满足同主题或发现直接学术回应，两侧证据分别属于对应论文、
    条件四字段必填、分类枚举、reason 非空；
 5. 阶段失败：topics / disputes 失败时 Run 显式失败，逐篇产物保留；
 6. 覆盖统计只读冻结快照；
@@ -18,7 +18,9 @@
 
 from __future__ import annotations
 
+import json
 import uuid
+from itertools import combinations
 
 import pytest
 from tests.conftest import analysis_extract_payload, make_text_pdf_file
@@ -166,6 +168,71 @@ def _evidence_of(run, paper_id) -> list[str]:
         .order_by("page_number", "ordinal")
         .values_list("id", flat=True)
     ]
+
+
+def test_direct_response_crosses_topics_without_enrolling_unrelated_pairs(client_a, project_a, monkeypatch):
+    monkeypatch.setattr("apps.jobs.services.dispatch", lambda job: None)
+    papers = []
+    for index, (title, content) in enumerate((
+        ("A Study of Attention Weight Explanations",
+         "We measure attention under a counterfactual intervention."),
+        ("Alternative Evidence for Attention Explanations",
+         "We challenge A Study of Attention Weight Explanations and test its central claim."),
+        ("An Overview of Different Benchmarks",
+         "We cite A Study of Attention Weight Explanations among studies using the benchmark."),
+    )):
+        response = client_a.post(
+            f"/api/v1/projects/{project_a.id}/papers/upload",
+            {"title": title, "file": make_text_pdf_file([f"Abstract\n{content}"], name=f"test{index}.pdf")},
+            format="multipart",
+            HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+        )
+        assert response.status_code == 201, response.json()
+        papers.append(response.json()["data"]["id"])
+
+    def singleton_topics(ids):
+        return [
+            {"name": f"Singleton {i}", "description": "", "paper_ids": [paper], "evidence_ids": []}
+            for i, paper in enumerate(ids)
+        ], []
+
+    seen = _patch_llm(monkeypatch, topic_plan=singleton_topics)
+    run, _ = _run_pipeline(client_a, project_a)
+    assert seen["disputes"] == [sorted(papers[:2])]
+    audit = run.config_snapshot["dispute_comparison_audit"]
+    selected = next(row for row in audit if row["reason"] == "direct_response")
+    assert selected["evidence_id"] in _evidence_of(run, papers[1])
+    assert selected["saved_candidates"] == 0
+    assert sum(row["reason"] == "no_shared_topic_or_direct_response" for row in audit) == 2
+
+    from scripts.dispute_experiment import export_inputs
+
+    paper_hashes = {str(paper.paper_id): paper.file_sha256 for paper in run.run_papers.all()}
+    corpus = {
+        "papers": {
+            f"P{index}": {"group": "N1", "sha256": paper_hashes[paper_id]}
+            for index, paper_id in enumerate(papers)
+        },
+        "cases": [
+            {
+                "case_id": code,
+                "group": "N1",
+                "stratum": "natural",
+                "left": "P0",
+                "right": right,
+                "question": run.research_question,
+            }
+            for code, right in (("reply", "P1"), ("citation", "P2"))
+        ],
+    }
+    snapshot = export_inputs(corpus, {"N1": str(run.id)})
+    cases = {row["case_id"]: row for row in snapshot["cases"]}
+    assert cases["reply"]["selection"] == {
+        "shared_topic": None,
+        "direct_response": {"paper": "P1", "evidence_id": selected["evidence_id"]},
+    }
+    assert cases["citation"]["selection"]["direct_response"] is None
+    assert selected["evidence_id"] in snapshot["papers"]["P1"]["sources"]
 
 
 # ── 1. 完整流水线 ─────────────────────────────────────────────
@@ -654,6 +721,42 @@ def test_topics_failure_fails_run_but_keeps_papers(client_a, project_a, corpus, 
 
     assert Job.objects.get(pk=job_id).status == "failed"
     assert RetrievalResult.objects.count() == 0
+
+
+def test_invalid_dispute_batch_recovers_every_pair_with_a_smaller_response(
+    client_a, project_a, corpus, monkeypatch,
+):
+    from apps.analysis import services as analysis_services
+    from apps.llm.schemas import TASK_COMPARE_DISPUTES
+
+    corpus.append(_upload(client_a, project_a, name="gamma"))
+    _patch_llm(monkeypatch)
+    normal_call = analysis_services.call_structured
+    comparisons = []
+
+    def model(context, request):
+        if request.task_type == TASK_COMPARE_DISPUTES:
+            comparisons.append(request)
+            if len(request.allowed_paper_ids) > 2:
+                raise ApiError("MODEL_OUTPUT_INVALID", "模拟响应在格式修复后仍无效")
+            assert request.payload["max_disputes"] == 1
+            candidates = json.loads(request.payload["candidate_papers"])
+            left, right = candidates
+            return _Result({
+                "disputes": [_dispute_payload(
+                    left["paper_id"], right["paper_id"],
+                    left["evidence"][0]["evidence_id"], right["evidence"][0]["evidence_id"],
+                )],
+            })
+        return normal_call(context, request)
+
+    monkeypatch.setattr(analysis_services, "call_structured", model)
+    run, _ = _run_pipeline(client_a, project_a)
+    assert len(comparisons) == 4
+    pairs = {tuple(req.allowed_paper_ids) for req in comparisons[1:]}
+    assert pairs == set(combinations(sorted(paper["id"] for paper in corpus), 2))
+    assert len({req.logical_call_id for req in comparisons}) == 4
+    assert run.disputes.count() == 3
 
 
 def test_disputes_failure_fails_run_but_keeps_topics(client_a, project_a, corpus, monkeypatch):

@@ -2,8 +2,10 @@
 
 from pypdfium2 import PdfiumError
 
-from apps.parsing.locations import compact, locate_quote
+from apps.parsing.locations import locate_quote
 from apps.parsing.models import EvidenceChunk
+from apps.parsing.quote_text import find_quote
+from apps.reviews.research_evidence import INSUFFICIENT_DISPUTES
 from apps.reviews.schemas import SectionsValidationError
 from apps.reviews.structure import (
     COMMENTARY_KEYS,
@@ -15,7 +17,9 @@ from apps.reviews.structure import (
 )
 
 
-def ground_sections(run, sections, *, rewrite=False, source_sections=None, commentary=None):
+def ground_sections(
+    run, sections, *, rewrite=False, source_sections=None, commentary=None, research_excerpts=None
+):
     if commentary is None:
         commentary = is_commentary_structure(sections) or source_sections is not None
     wanted = {str(e) for s in sections for b in s["blocks"] for e in b["evidence_ids"]}
@@ -30,6 +34,24 @@ def ground_sections(run, sections, *, rewrite=False, source_sections=None, comme
                 for block in section["blocks"]:
                     for eid in block["evidence_ids"]:
                         basis.setdefault(eid, []).extend(basis_citations[block["block_id"]])
+    for eid, excerpts in (research_excerpts or {}).items():
+        if eid not in wanted:
+            continue
+        chunk = rows.get(eid)
+        if chunk is None or chunk.verification != "text_matched":
+            raise SectionsValidationError("冻结研究证据没有可定位的 PDF 原文")
+        asset = papers[chunk.parsed_document_id].file_asset
+        for excerpt in excerpts:
+            if not find_quote(chunk.text, excerpt):
+                raise SectionsValidationError("冻结研究证据不属于所引原文片段")
+            try:
+                _, positions = locate_quote(asset, chunk.page_number, excerpt, require_complete=False)
+            except (PdfiumError, ValueError, IndexError, OSError) as exc:
+                raise SectionsValidationError("冻结研究证据无法定位至原 PDF") from exc
+            basis.setdefault(eid, []).extend(
+                {"evidence_id": eid, "filename": asset.original_filename, **position}
+                for position in positions
+            )
     for section in sections:
         key = section["section_key"]
         titles = SECTION_TITLES if commentary else LEGACY_SOURCE_TITLES
@@ -39,6 +61,12 @@ def ground_sections(run, sections, *, rewrite=False, source_sections=None, comme
             text, ids = block["text"], block["evidence_ids"]
             if "模拟草稿" in text:
                 raise SectionsValidationError("综述正文不得包含模拟草稿提示")
+            if (
+                key == "limitations" and text == INSUFFICIENT_DISPUTES
+                and block["kind"] == "transition" and not ids
+            ):
+                citations[block["block_id"]] = []
+                continue
             if text == MISSING_CONTENT and block["kind"] == "transition" and not ids:
                 if len(section["blocks"]) != 1:
                     raise SectionsValidationError("缺失说明须独立占据该模块，不可与正文混用")
@@ -62,7 +90,7 @@ def ground_sections(run, sections, *, rewrite=False, source_sections=None, comme
             chunk = rows.get(str(ids[0]))
             if chunk is None or chunk.verification != "text_matched":
                 raise SectionsValidationError("正文证据必须有可定位的 PDF 文本层")
-            if compact(text) not in compact(chunk.text):
+            if not find_quote(chunk.text, text):
                 raise SectionsValidationError("正文必须采用所引证据的原文表述，不得添加或改写内容")
             rp = papers[chunk.parsed_document_id]
             try:

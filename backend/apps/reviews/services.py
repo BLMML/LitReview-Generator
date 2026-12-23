@@ -25,6 +25,7 @@ from typing import Any
 
 from django.conf import settings
 from django.db import transaction
+from pypdfium2 import PdfiumError
 
 from apps.common.auth import ActorContext
 from apps.common.http import api_error
@@ -45,6 +46,13 @@ from apps.reviews.models import (
     Review,
     ReviewRevision,
     ValidationReport,
+)
+from apps.reviews.research_evidence import (
+    INSUFFICIENT_DISPUTES,
+    dispute_issue,
+    freeze_disputes,
+    prepare_research_evidence,
+    result_blocks,
 )
 from apps.reviews.schemas import (
     MAX_BLOCKS_TOTAL,
@@ -74,21 +82,20 @@ EVIDENCE_PER_SECTION_MIN = 5
 EVIDENCE_PER_SECTION_MAX = 10
 
 # 生成配置版本：模板或生成参数改变时必须提升
-GENERATION_VERSION = "review-gen-v6-source-selection"
+GENERATION_VERSION = "review-gen-v8-auditable-dispute-passages"
 
 SECTION_REQUIREMENTS = {
     "background": "研究背景：仅摘录文献明确交代的研究背景与问题情境。",
     "significance": "研究意义：仅摘录文献明确说明的研究意义，不自行评价研究价值。",
     "approach": "研究思路：仅摘录文献明确说明的研究思路、研究路径与方法安排。",
     "theoretical_basis": "理论基础：仅摘录文献明确采用或阐述的理论基础。",
-    "research_status": "国内外研究现状：仅摘录文献对国内外已有研究的陈述，不引入外部文献。",
+    "research_status": "国内外研究现状：优先摘录与研究问题有关的对照结果、指标和适用条件，不引入外部文献。",
     "achievements": "已取得的成果：基于前文概括已证实的成果及适用边界，不将计划当成结果。",
     "limitations": (
-        "文献的不足之处：至少两个真实学术争议；逐个对比观点合理性与局限，分析根本原因。"
-        "同一争议使用相同编号，材料不足不编造。"
+        "文献的不足之处：只使用已绑定双侧原文的结构化争议。保留候选性质与适用条件。"
     ),
     "innovation": (
-        "本文创新点：基于前文争议，分别提出研究空白、未来突破方向与本文拟开展的创新点。"
+        "本文创新点：基于已有发现与实验边界，分别提出研究空白、未来突破方向与本文拟开展的创新点。"
         "明确为研究设想，不宣称已经验证、首创或优于既有研究。"
     ),
 }
@@ -252,6 +259,8 @@ def _generation_template_version() -> str:
             "target_chars": 1,
             "section_target_chars": 1,
             "prior_sections": "",
+            "dispute_context": "",
+            "experimental_results": "",
         },
         task_type=TASK_REVIEW_SECTION,
     ).version
@@ -275,6 +284,7 @@ def _build_config_snapshot(run: Any, *, review_id: uuid.UUID, target_chars: int)
         "version": GENERATION_VERSION,
         "source_policy": COMMENTARY_POLICY,
         "commentary_min_controversies": 2,
+        "dispute_snapshot": freeze_disputes(run),
         "insufficient_commentary_export": "allow_with_notice",
         "location_revision": LOCATION_REVISION,
         "source_quote_revision": SOURCE_QUOTE_REVISION,
@@ -328,6 +338,13 @@ def generate_review(context: ExecutionContext, review_id: Any) -> ReviewRevision
 
     sections: list[dict[str, Any]] = []
     record_progress(context, stage="freeze_inputs", completed=0, total=len(SECTION_KEYS), unit="section")
+    disputes, excerpts, comparisons, dispute_audit = prepare_research_evidence(
+        run, config["dispute_snapshot"], limit=min(3, int(config["max_blocks_per_section"]))
+    )
+    config.update(
+        disputes=disputes, research_excerpts=excerpts,
+        experimental_results=comparisons, dispute_audit=dispute_audit,
+    )
     for position, section_key in enumerate(SECTION_KEYS):
         context.ensure_not_cancelled()
         sections.append(
@@ -358,6 +375,7 @@ def _frozen_generation_config(review: Review) -> dict[str, Any]:
                 "section_target_chars",
                 "section_queries",
                 "section_requirements",
+                "dispute_snapshot",
             )
         )
     ):
@@ -383,6 +401,19 @@ def _generate_section(
     record_progress(context, stage="retrieve_sections", completed=position)
     source_sections = [s for s in (prior_sections or []) if s["section_key"] in SOURCE_KEYS]
     max_blocks = _remaining_section_blocks(config, section_key, prior_sections or [])
+    comparisons = config["experimental_results"] if section_key == "achievements" else []
+    fixed_blocks = list(result_blocks(comparisons))[:max_blocks]
+    if section_key == "limitations" and not config["disputes"]:
+        fixed_blocks = [{"kind": "transition", "text": INSUFFICIENT_DISPUTES, "evidence_ids": []}]
+    if section_key == "limitations" and config["disputes"]:
+        # Only numbers that can fit both comparison and qualified cause go to the model.
+        disputes = config["disputes"][:max_blocks // 2]
+        if len(disputes) < 2:
+            fixed_blocks = [{"kind": "transition", "text": INSUFFICIENT_DISPUTES, "evidence_ids": []}]
+    else:
+        disputes = []
+    max_model_blocks = max_blocks - len(fixed_blocks)
+    excerpts = config["research_excerpts"] if section_key in COMMENTARY_KEYS else {}
     if section_key in COMMENTARY_KEYS:
         by_id = {}
         for section in source_sections:
@@ -391,17 +422,26 @@ def _generate_section(
                     by_id.setdefault(eid, {"evidence_id": eid, "source_passages": []})[
                         "source_passages"
                     ].append(block["text"])
+        extra_ids = {eid for item in comparisons for eid in item["evidence_ids"]}
+        extra_ids.update(
+            eid for item in disputes for side in ("left_claim", "right_claim")
+            for eid in item[side]["evidence_ids"]
+        )
+        for eid in sorted(extra_ids):
+            by_id.setdefault(eid, {"evidence_id": eid, "source_passages": []})["source_passages"].extend(
+                excerpts[eid]
+            )
         package = {"chunks": list(by_id.values()), "ids": list(by_id)}
     else:
         package = _section_evidence(context, run, section_key, config)
     record_progress(context, stage="generate_sections", completed=position)
-    if not package["chunks"]:
+    if not package["chunks"] or not max_model_blocks or (section_key == "limitations" and not disputes):
         context.ensure_not_cancelled()
         return _validated_section(
             {
                 "section_key": section_key,
                 "title": SECTION_TITLES[section_key],
-                "blocks": [
+                "blocks": fixed_blocks or [
                     {
                         "kind": "transition",
                         "text": MISSING_CONTENT,
@@ -413,6 +453,7 @@ def _generate_section(
             run,
             max_blocks=max_blocks,
             source_sections=source_sections,
+            research_excerpts=excerpts,
         )
 
     catalog, offered_chunks = (
@@ -437,8 +478,13 @@ def _generate_section(
             else []
         ),
         "evidence_package": _json(offered_chunks),
+        "dispute_context": _json({
+            "counts": config["dispute_snapshot"]["counts"],
+            "allowed": [{"number": index, **item} for index, item in enumerate(disputes, 1)],
+        }),
+        "experimental_results": _json(comparisons),
         "allowed_evidence_ids": _json(package["ids"]),
-        "max_blocks": max_blocks,
+        "max_blocks": max_model_blocks,
         "target_chars": int(config["target_chars"]),
         "section_target_chars": int(config["section_target_chars"][section_key]),
     }
@@ -461,13 +507,27 @@ def _generate_section(
         result = call_structured(context, request)
         context.ensure_not_cancelled()
         try:
+            payload = result.payload
+            model_blocks = payload["blocks"]
+            if fixed_blocks:
+                model_blocks = [b for b in model_blocks if b.get("kind") != "transition"]
+            if section_key in COMMENTARY_KEYS:
+                for block in model_blocks:
+                    if issue := dispute_issue(block, disputes):
+                        raise SectionsValidationError(issue)
+            notices = fixed_blocks
+            if section_key == "limitations" and not notices and len(_written_disputes(model_blocks)) < 2:
+                notices = [{"kind": "transition", "text": INSUFFICIENT_DISPUTES, "evidence_ids": []}]
+                model_blocks = [b for b in model_blocks if b["kind"] == "claim"][:max_blocks - 1]
+            ordered_blocks = [*notices, *model_blocks]
             return _validated_section(
-                result.payload,
+                {**payload, "blocks": ordered_blocks},
                 section_key,
                 run,
                 max_blocks=max_blocks,
                 source_sections=source_sections,
                 source_catalog=catalog,
+                research_excerpts=excerpts,
             )
         except SectionsValidationError as exc:
             if attempt:
@@ -508,8 +568,17 @@ def _remaining_section_blocks(config, section_key, prior_sections):
     return min(per_section, available)
 
 
+def _written_disputes(blocks):
+    comparisons = {
+        b.get("controversy_number") for b in blocks if b.get("analysis_role") == "viewpoint_comparison"
+    }
+    causes = {b.get("controversy_number") for b in blocks if b.get("analysis_role") == "root_cause"}
+    return (comparisons & causes) - {None}
+
+
 def _validated_section(
-    payload: Any, section_key: str, run: Any, *, max_blocks: int, source_sections=None, source_catalog=None
+    payload: Any, section_key: str, run: Any, *, max_blocks: int, source_sections=None, source_catalog=None,
+    research_excerpts=None,
 ) -> dict[str, Any]:
     """校验单节输出并补齐后端分配的 block_id。"""
     from apps.analysis.services import _run_scope
@@ -558,6 +627,7 @@ def _validated_section(
         rewrite=True,
         commentary=True,
         source_sections=source_sections if section_key in COMMENTARY_KEYS else None,
+        research_excerpts=research_excerpts,
     )
     return validated[0]
 
@@ -581,7 +651,18 @@ def _commit_revision(
         expected_keys=list(SECTION_KEYS),
         max_blocks_per_section=int(config["max_blocks_per_section"]),
     )
-    source_citations = ground_sections(run, final_sections)
+    source_citations = ground_sections(run, final_sections, research_excerpts=config["research_excerpts"])
+    limitation_index = SECTION_KEYS.index("limitations")
+    limitation = final_sections[limitation_index]["blocks"]
+    offered = _remaining_section_blocks(config, "limitations", final_sections[:limitation_index]) // 2
+    written = _written_disputes(limitation)
+    audit = {candidate_id: {"reason": reason} for candidate_id, reason in config["dispute_audit"].items()}
+    for number, candidate in enumerate(config["disputes"], 1):
+        blocks = [b["block_id"] for b in limitation if b.get("controversy_number") == number]
+        reason = "drafted" if number in written else (
+            "section_limit" if number > offered else "incomplete_commentary" if blocks else "not_selected"
+        )
+        audit[candidate["id"]] = {"reason": reason, "block_ids": blocks}
     content_hash = sections_content_hash(final_sections)
     record_progress(context, stage="commit_revision")
     with transaction.atomic():
@@ -596,7 +677,7 @@ def _commit_revision(
             analysis_revision=review.analysis_revision,
             corpus_revision=run.corpus_revision,
             sections=final_sections,
-            config_snapshot={**dict(config), "source_citations": source_citations},
+            config_snapshot={**dict(config), "source_citations": source_citations, "dispute_audit": audit},
             source=REVISION_SOURCE_GENERATED,
             created_by=review.project.owner,
             source_job_id=context.job_id,
@@ -670,7 +751,9 @@ def save_revision(
                 expected_keys=[s["section_key"] for s in latest.sections],
             )
             if latest.config_snapshot.get("source_policy") in (SOURCE_POLICY, COMMENTARY_POLICY):
-                source_citations = ground_sections(review.run, validated)
+                source_citations = ground_sections(
+                    review.run, validated, research_excerpts=latest.config_snapshot.get("research_excerpts")
+                )
             else:
                 source_citations = {}
         except SectionsValidationError as exc:
@@ -729,6 +812,11 @@ def create_validation(actor: Any, review_id: Any, payload: Mapping[str, Any], ke
                 "max_tokens": settings.LLM_MAX_OUTPUT_TOKENS,
             },
             "evidence_hash": snapshot_hash(evidence_snapshot(revision)),
+            "disputes": (
+                revision.config_snapshot["disputes"] if "disputes" in revision.config_snapshot else
+                freeze_disputes(revision.run)["eligible"]
+                if revision.analysis_revision == revision.run.analysis_revision else []
+            ),
             **validation_schema_config(),
         }
         report = ValidationReport.objects.create(
@@ -875,7 +963,10 @@ def create_export(actor: Any, review_id: Any, payload: Mapping[str, Any], key: A
             "analysis_revision": revision.analysis_revision,
             "content_hash": revision.content_hash,
             "sections": revision.sections,
-            "source_citations": ground_sections(revision.run, revision.sections),
+            "source_citations": ground_sections(
+                revision.run, revision.sections,
+                research_excerpts=revision.config_snapshot.get("research_excerpts"),
+            ),
             "commentary_notices": commentary_notices(revision.sections, report.blocks),
             "warnings": warnings,
             "papers": _frozen_bibliography_papers(revision),
@@ -1141,11 +1232,14 @@ def _section_evidence(
             paper = papers.get(str(chunk["paper_id"]))
             if paper is None:
                 continue
-            passages = quotable_passages(paper.file_asset, chunk["page_number"], chunk["text"])
+            try:
+                passages = quotable_passages(paper.file_asset, chunk["page_number"], chunk["text"])
+            except (PdfiumError, ValueError, IndexError, OSError):
+                # A faulty text layer on one candidate page must not discard other grounded evidence.
+                logger.info("跳过无法定位的原文片段 run=%s evidence=%s", run.id, chunk["evidence_id"])
+                continue
             if passages:
                 usable.append({**chunk, "quotable_passages": passages})
-        if not usable:
-            raise api_error("INVALID_EVIDENCE", "本节原文没有可完整定位的句子或段落，请核对 PDF 文本层")
         chunks = usable
     return {"chunks": chunks, "ids": [item["evidence_id"] for item in chunks]}
 

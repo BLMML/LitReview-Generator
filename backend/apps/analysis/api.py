@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import UUID
 
 from django.urls import path
 from rest_framework import serializers
@@ -30,6 +31,8 @@ from apps.common.http import (
 )
 from apps.common.idempotency import parse_idempotency_key
 from apps.jobs.models import JOB_KIND_ANALYZE, Job
+from apps.llm.models import ModelCall
+from apps.llm.schemas import TASK_PAPER_EXTRACT
 from apps.projects.selectors import get_owned_project
 
 
@@ -144,6 +147,7 @@ class PaperAnalysisSerializer(serializers.Serializer):
     id = serializers.UUIDField()
     run_id = serializers.SerializerMethodField()
     paper_id = serializers.SerializerMethodField()
+    model_mode = serializers.SerializerMethodField()
     research_question = serializers.SerializerMethodField()
     research_object = serializers.SerializerMethodField()
     methods = serializers.SerializerMethodField()
@@ -158,6 +162,24 @@ class PaperAnalysisSerializer(serializers.Serializer):
 
     def get_paper_id(self, obj: PaperAnalysis) -> str:
         return str(obj.run_paper.paper_id)
+
+    def get_model_mode(self, obj: PaperAnalysis) -> str | None:
+        call_ids = []
+        for value in obj.model_call_ids:
+            try:
+                call_ids.append(UUID(str(value)))
+            except ValueError:
+                continue
+        modes = {
+            mode for mode in ModelCall.objects.filter(
+                pk__in=call_ids,
+                project_id=obj.run_paper.run.project_id,
+                task_type=TASK_PAPER_EXTRACT,
+                outcome="succeeded",
+            ).values_list("model_snapshot__mode", flat=True)
+            if mode in ("mock", "real")
+        }
+        return modes.pop() if len(modes) == 1 else None
 
     def _field(self, obj: PaperAnalysis, name: str) -> Any:
         return (obj.payload or {}).get(name)
@@ -244,7 +266,7 @@ def paper_analysis(request: Any, run_id: Any, paper_id: Any) -> Response:
     actor = require_actor(request)
     _owned_run(actor, run_id)
     analysis = (
-        PaperAnalysis.objects.select_related("run_paper")
+        PaperAnalysis.objects.select_related("run_paper__run")
         .filter(run_paper__run_id=run_id, run_paper__paper_id=paper_id)
         .first()
     )

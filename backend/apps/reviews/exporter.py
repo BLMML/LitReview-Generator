@@ -95,6 +95,7 @@ def render_docx(
     bibliography: Sequence[Any],
     evidence: Sequence[Any],
 ) -> StagedFile:
+    from apps.reviews.research_evidence import INSUFFICIENT_DISPUTES
     from apps.reviews.structure import (
         MISSING_CONTENT,
         commentary_notices,
@@ -124,7 +125,7 @@ def render_docx(
         for block in section["blocks"]:
             paragraph = doc.add_paragraph(block["text"])
             sources = citations.get(block["block_id"])
-            if block["text"] == MISSING_CONTENT and not block["evidence_ids"]:
+            if block["text"] in (MISSING_CONTENT, INSUFFICIENT_DISPUTES) and not block["evidence_ids"]:
                 continue
             if not sources:
                 raise api_error("INVALID_EVIDENCE", "正文缺少可靠的 PDF 页段行出处")

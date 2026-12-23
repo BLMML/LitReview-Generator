@@ -149,6 +149,9 @@ def test_word_body_only_contains_source_text_and_real_pdf_locations(client_a, va
     blocks = [b for s in validated.revision.sections for b in s["blocks"]]
     assert len(body) == len(blocks)
     for text, block in zip(body, blocks, strict=True):
+        if not block["evidence_ids"]:
+            assert text == block["text"]
+            continue
         assert text.startswith(block["text"] + "（《")
         for position in citations[block["block_id"]]:
             assert position["filename"] in text
@@ -238,7 +241,45 @@ def test_page_start_continuation_is_not_offered_as_an_intact_sentence(monkeypatc
     )
     passages = locations.quotable_passages(SimpleNamespace(storage_key="x", sha256="x"), 2, text)
     assert "This complete sentence preserves its meaning." in passages
-    assert ("a clause continuing the previous page." in passages) is indented
+    assert "a clause continuing the previous page." not in passages
+
+
+def test_hyphenated_pdf_word_preserves_original_lines(monkeypatch):
+    monkeypatch.setattr(
+        locations, "page_lines", lambda *args: (
+            {"text": "Changing the la-", "paragraph": 1, "line": 1},
+            {"text": "bels barely affects the score.", "paragraph": 1, "line": 2},
+        )
+    )
+    asset = SimpleNamespace(storage_key="x", sha256="x")
+    quote = "Changing the labels barely affects the score."
+    assert locations.quotable_passages(asset, 1, quote) == [
+        "Changing the la-bels barely affects the score."
+    ]
+    original, spans = locations.locate_quote(asset, 1, quote)
+    assert "la-bels" in original
+    assert spans == [{"page": 1, "paragraph": 1, "line_start": 1, "line_end": 2}]
+
+
+def test_dependent_english_excerpt_keeps_antecedent(monkeypatch):
+    text = "Earlier work assumes neighbors agree. In this work, we challenge this assumption."
+    monkeypatch.setattr(locations, "page_lines", lambda *args: ({"text": text, "paragraph": 1, "line": 1},))
+    passages = locations.quotable_passages(SimpleNamespace(storage_key="x", sha256="x"), 1, text)
+    assert text in passages
+    assert "In this work, we challenge this assumption." not in passages
+
+
+def test_pdf_unwrap_does_not_join_distinct_paragraphs(monkeypatch):
+    monkeypatch.setattr(
+        locations, "page_lines", lambda *args: (
+            {"text": "Changing the la-", "paragraph": 1, "line": 1},
+            {"text": "bels barely affects the score.", "paragraph": 2, "line": 1},
+        )
+    )
+    with pytest.raises(ValueError, match="无法匹配"):
+        locations.locate_quote(
+            SimpleNamespace(storage_key="x", sha256="x"), 1, "Changing the labels barely affects the score."
+        )
 
 
 @pytest.mark.parametrize(

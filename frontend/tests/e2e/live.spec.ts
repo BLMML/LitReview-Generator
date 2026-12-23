@@ -39,6 +39,7 @@ test('real HTTP: two real papers → analysis → evidence → edit → bound va
   await expect(page.getByRole('heading', { name: '模拟联调主题', exact: true })).toBeVisible()
   await page.getByRole('button', { name: '要素与摘要' }).first().click()
   await expect(page.getByRole('heading', { name: '单篇分析', exact: true })).toBeVisible()
+  await expect(page.getByText('本次快照使用模拟模型', { exact: false })).toBeVisible()
   await page.getByRole('button', { name: '证据 1 ↗' }).first().click()
   await expect(page.getByRole('heading', { name: '原文在这里' })).toBeVisible()
   await expect(page.locator('canvas')).toHaveAttribute('width', /[1-9]/)

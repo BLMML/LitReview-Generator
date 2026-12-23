@@ -146,22 +146,24 @@ def test_inconsistent_cache_usage_is_unknown():
 
 
 @pytest.mark.parametrize(
-    "content,finish",
+    "content,finish,reason",
     [
-        ("", "stop"),
-        ("{}", "length"),
-        ("[]", "stop"),
-        ('{"a": NaN}', "stop"),
-        ('{"a":1,"a":2}', "stop"),
-        ("```json\n{}\n```", "stop"),
+        ("", "stop", "empty_content"),
+        ("   ", "stop", "empty_content"),
+        ("{}", "length", "truncated"),
+        ("[]", "stop", "non_object_json"),
+        ('{"a": NaN}', "stop", "invalid_json"),
+        ('{"a":1,"a":2}', "stop", "invalid_json"),
+        ("```json\n{}\n```", "stop", "invalid_json"),
     ],
 )
-def test_invalid_completion_is_rejected(content, finish):
+def test_invalid_completion_is_rejected(content, finish, reason):
     raw = response()
     raw["choices"][0] = {"finish_reason": finish, "message": {"content": content}}
     with pytest.raises(ApiError) as error:
         normalize_response(raw)
     assert error.value.code == "MODEL_OUTPUT_INVALID"
+    assert error.value.details == {"reason": reason}
 
 
 CASES = json.loads((django_settings.BASE_DIR / "tests/fixtures/llm_cases.json").read_text("utf-8"))["cases"]

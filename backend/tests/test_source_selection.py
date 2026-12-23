@@ -128,10 +128,11 @@ def test_generate_selection_copies_pdf_and_excludes_old_analysis(client_a, run_r
     review = Review.objects.get(pk=accepted["resource_id"])
     revision = services.generate_review(claim_execution(accepted["job_id"]), review.pk)
     assert [s["section_key"] for s in revision.sections] == list(SECTION_KEYS)
-    assert len(requests) == 8
+    generated_sections = [s for s in revision.sections if s["section_key"] != "limitations"]
+    assert [r.payload["section_key"] for r in requests] == [s["section_key"] for s in generated_sections]
     assert revision.config_snapshot["source_selection_revision"] == "pdf-passage-selection-v1"
     assert ground_sections(run_ready, revision.sections) == revision.config_snapshot["source_citations"]
-    for section, request in zip(revision.sections, requests, strict=True):
+    for section, request in zip(generated_sections, requests, strict=True):
         assert all("source_passage_id" not in block for block in section["blocks"])
         if section["section_key"] in SOURCE_KEYS:
             package = json.loads(request.payload["evidence_package"])

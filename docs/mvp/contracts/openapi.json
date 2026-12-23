@@ -5213,6 +5213,17 @@
             "type": "string",
             "format": "uuid"
           },
+          "model_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": ["mock", "real"]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "research_question": {
             "$ref": "#/components/schemas/EvidenceText"
           },
@@ -5257,6 +5268,7 @@
           "id",
           "run_id",
           "paper_id",
+          "model_mode",
           "research_question",
           "research_object",
           "methods",
